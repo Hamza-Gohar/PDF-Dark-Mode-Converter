@@ -1,0 +1,151 @@
+# PDF Dark Mode Converter (`darkpdf`)
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![OKLab Contrast](https://img.shields.io/badge/OKLab_Contrast-13.5%3A1_WCAG_AAA-2EA44F)](README.md#why-use-this-instead-of-naive-pdf-color-inverters)
+
+Convert any PDF—textbooks, academic papers, Urdu/Arabic Nastaliq RTL documents, CJK/Devanagari books, complex tables, charts, UI slides, and scanned documents—into an eye-friendly dark-mode PDF without breaking fonts, ligatures, diacritics, layout, bookmarks, or searchable text.
+
+![PDF Dark Mode Converter before and after comparison showing Urdu RTL, CJK, Devanagari, math, zebra tables, gradients, and curved diagrams](assets/before-after-dark-mode.png)
+
+---
+
+## Why Use This Instead of Naive PDF Color Inverters?
+
+Most PDF dark-mode extensions and simple inverters invert raw RGB values (`1 - x`), which causes harsh eye strain and visual defects:
+
+| Problem with Naive Inverters | How `PDF-Dark-Mode-Converter` Solves It |
+|---|---|
+| **Pure `#FFFFFF` on `#000000` glare** (21:1 contrast triggers halation around thin strokes) | Uses warm charcoal (`#16181D`) + soft parchment ivory (`#E6E0D4`, **13.5:1 WCAG AAA**) tuned in perceptual **OKLab** space |
+| **Broken Urdu / Arabic Nastaliq & harakaat** (when tools extract and re-render text) | Rewrites PDF content streams directly via `pikepdf`, keeping embedded `CIDFont` / `Type3` glyphs, ligatures, dots, and diacritics intact |
+| **Painful red edge vibration** (chromostereopsis from `#FF0000` on dark canvas) | Maps saturated reds to soft coral (`#E08C80`) and shifts dark navies to calm cerulean (`#7EAFEC`) while preserving semantic hues |
+| **Blinding table wireframes & lost row shading** | Separates orthogonal table gridlines (`#3F4654`) from text ink and keeps zebra-striped rows (`#16181D` / `#1B1E25`) and header cells (`#252E40`) distinct |
+| **Inverted dark banners, photos, and gradients** | Tracks painted Z-order surfaces so dark banners (`#1B2A4A`) stay dark with light text, 2-stop gradients adapt in vector mode, and photos keep natural colors |
+| **Pale halo rings from watermarks** | Converts white-backed translucent watermarks into halo-free low-opacity (`<= 0.08`) ink masks |
+| **Scanned books & OCR PDFs** | Detects scanned pages/diagrams automatically, smooths uneven lighting, tone-maps via a chunked 33³ OKLab 3D LUT, and preserves invisible `3 Tr` OCR layers |
+
+---
+
+## Eye-Comfort Themes
+
+![Comparison of Original Light PDF, Warm Charcoal theme, and Sepia Night theme](assets/themes-comparison.png)
+
+| Theme Flag | Canvas | Body Ink | Best For |
+|---|---|---|---|
+| `warm-charcoal` *(default)* | `#16181D` | `#E6E0D4` | Long reading sessions with zero pure-black glare |
+| `sepia-night` | `#1A1714` | `#E7DEC8` | Late-night study with lowest blue-light emission |
+| `midnight-slate` | `#12161F` | `#E2E7F0` | Cool deep-slate reading aesthetic |
+| `oled-soft` | `#0B0C0E` | `#DFD9CE` | AMOLED tablets and OLED screens without harsh `#FFFFFF` bloom |
+
+---
+
+## Installation
+
+Works on **Linux, macOS, and Windows** with zero external binary dependencies (`poppler` is not required).
+
+### Option 1: Install globally with `uv` or `pipx` (recommended)
+```bash
+uv tool install git+https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git
+# or with pipx:
+pipx install git+https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git
+```
+
+### Option 2: Install via `pip`
+```bash
+pip install git+https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git
+```
+
+### Option 3: Run directly from source clone
+```bash
+git clone https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git
+cd PDF-Dark-Mode-Converter
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e .
+```
+
+---
+
+## Usage
+
+### Convert a single PDF
+```bash
+darkpdf "document.pdf"
+# Output: "document (Dark Mode).pdf"
+```
+
+### Batch convert multiple files or an entire folder
+```bash
+darkpdf *.pdf
+darkpdf ./study_notes/ --out-dir ./dark_notes/
+```
+Files already ending in `(Dark Mode).pdf` and already-dark pages are skipped automatically unless `--force` is passed.
+
+### Choose a theme, handle encrypted PDFs, or force raster mode
+```bash
+# Late-night warm sepia theme
+darkpdf "book.pdf" --theme sepia-night
+
+# Password-protected PDF
+darkpdf "locked.pdf" --password "your-password"
+
+# Force high-DPI raster conversion (useful for complex artwork)
+darkpdf "slides.pdf" --mode raster --dpi 250
+```
+
+### Zero-Argument Desktop Picker
+Running `darkpdf` with no arguments on a graphical desktop opens a file picker (`zenity` with theme selector on Linux, or native `tkinter` file dialog on Windows/macOS). On headless terminals it prints CLI help.
+
+---
+
+## CLI Reference
+
+```text
+darkpdf [INPUTS...] [OPTIONS]
+
+Options:
+  --theme {warm-charcoal,sepia-night,midnight-slate,oled-soft}
+                        Eye-comfort color theme (default: warm-charcoal)
+  --mode {auto,vector,raster}
+                        Conversion engine (default: auto)
+  --watermarks {dim,keep-original}
+                        dim removes white watermark halos & lowers opacity (default: dim)
+  --dpi N               DPI when raster fallback or --mode raster runs (default: 220)
+  --out FILE            Explicit output path (single input only)
+  --out-dir DIR         Output directory for batch conversion
+  --password PASSWORD   Password for encrypted PDFs (prompts on TTY if omitted)
+  --force               Overwrite existing outputs and re-process Dark Mode files
+  -q, --quiet           Suppress per-file progress logs
+  --list-themes         Print theme hex values and exit
+  --version             Show package version and exit
+```
+
+---
+
+## How the Architecture Works
+
+1. **Per-Page Inspector (`darkpdf_core/converter.py`)**: Checks for already-dark backgrounds, collects cross-page watermark statistics, inspects `Type 3` glyph usage, and detects unsupported shadings/tiling patterns inside pages and nested `Form` XObjects.
+2. **Deferred Paint-Time Stream Rewriter**: Tracks `q/Q` graphics state, affine CTM transforms, clip intersections (`W`/`W*`/`n`), color spaces (`DeviceGray`, `DeviceRGB`, `DeviceCMYK`, `ICCBased`, `Indexed`, `Separation`, `CalGray`/`CalRGB`), and a Z-ordered painted surface stack—resolving each element's role (`text`, `surface`, `border`) at paint time.
+3. **Vector Gradients, Inline Images, & Annotations**: Rewrites 2-stop `ShadingType` 2/3 gradients and `PatternType 2` CSS linear gradients in vector mode, promotes glare-heavy inline charts (`BI..ID..EI`), adapts `/Highlight`/`/Ink`/`/AP` annotations while preserving `/Link` hyperlinks, and falls back to in-process `pypdfium2` rendering only for unsupported mesh shadings or tiling patterns.
+4. **Perceptual OKLab Image & Scan Engine (`darkpdf_core/colors.py`, `darkpdf_core/images.py`)**: Distinguishes light-background scans/diagrams from natural photos, flattens uneven scan illumination, and applies a chunked 33³ OKLab 3D LUT with WCAG contrast verification.
+
+---
+
+## Testing & Visual Quality Audit
+
+```bash
+pip install -e ".[dev]"
+pytest -v tests/test_suite.py
+python tests/verify_pdf.py --run-unit-tests
+```
+
+To audit any converted PDF (verifying margin background accuracy, zero glare leaks above `Y_wcag > 0.85`, and minimum ink contrast):
+```bash
+python tests/verify_pdf.py --pdf "document (Dark Mode).pdf" --theme warm-charcoal
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

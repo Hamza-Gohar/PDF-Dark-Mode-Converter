@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-dark-mode-converter"
+version = "0.2.0"
+description = "Convert PDFs (Urdu, Arabic, English, CJK, tables, diagrams, and scans) into eye-friendly dark mode with OKLab contrast control."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = [
+    "pdf",
+    "dark-mode",
+    "night-mode",
+    "eye-care",
+    "urdu",
+    "arabic",
+    "rtl",
+    "oklab",
+    "pikepdf",
+    "accessibility",
+]
+dependencies = [
+    "pikepdf>=9.0.0",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+    "pypdfium2>=4.30.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+darkpdf = "darkpdf_core.cli:main"
+
+[tool.setuptools]
+packages = ["darkpdf_core"]

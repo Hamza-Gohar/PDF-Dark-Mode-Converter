@@ -1,0 +1,23 @@
+# Never commit PDF inputs, dark-mode outputs, or temporary files
+*.pdf
+*.PDF
+*.tmp.pdf
+
+# Python / Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local verification / scratch renders
+scratch/
+compare/
+dark_samples/
+samples/
