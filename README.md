@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![OKLab Contrast](https://img.shields.io/badge/OKLab_Contrast-13.5%3A1_WCAG_AAA-2EA44F)](README.md#why-use-this-instead-of-naive-pdf-color-inverters)
 
-Convert any PDF—textbooks, academic papers, Urdu/Arabic Nastaliq RTL documents, CJK/Devanagari books, complex tables, charts, UI slides, and scanned documents—into an eye-friendly dark-mode PDF without breaking fonts, ligatures, diacritics, layout, bookmarks, or searchable text.
+Convert any PDF or Word (`.docx`) document—textbooks, academic papers, Urdu/Arabic Nastaliq RTL documents, CJK/Devanagari books, complex tables, charts, UI slides, and scanned documents—into an eye-friendly dark-mode PDF or editable dark-mode `.docx` without breaking fonts, ligatures, diacritics, layout, bookmarks, or searchable text.
 
 ![PDF Dark Mode Converter before and after comparison showing Urdu RTL, CJK, Devanagari, math, zebra tables, gradients, and curved diagrams](assets/before-after-dark-mode.png)
 
@@ -68,18 +68,25 @@ pip install -e .
 
 ## Usage
 
-### Convert a single PDF
+### Convert a single PDF or `.docx`
 ```bash
 darkpdf "document.pdf"
 # Output: "document (Dark Mode).pdf"
+
+darkpdf "notes.docx"
+# Output: "notes (Dark Mode).docx" (editable Word file; zero external binaries required)
+
+# Optional: export a .docx straight to dark-mode PDF (requires LibreOffice on PATH)
+darkpdf "notes.docx" --to pdf
+# Output: "notes (Dark Mode).pdf"
 ```
 
 ### Batch convert multiple files or an entire folder
 ```bash
-darkpdf *.pdf
+darkpdf *.pdf *.docx
 darkpdf ./study_notes/ --out-dir ./dark_notes/
 ```
-Files already ending in `(Dark Mode).pdf` and already-dark pages are skipped automatically unless `--force` is passed.
+Files already ending in `(Dark Mode).pdf` or `(Dark Mode).docx`, Word lock files (`~$*.docx`), and already-dark pages/documents are skipped automatically unless `--force` is passed.
 
 ### Choose a theme, handle encrypted PDFs, or force raster mode
 ```bash
@@ -107,7 +114,8 @@ Options:
   --theme {warm-charcoal,sepia-night,midnight-slate,oled-soft}
                         Eye-comfort color theme (default: warm-charcoal)
   --mode {auto,vector,raster}
-                        Conversion engine (default: auto)
+                        PDF conversion engine (default: auto)
+  --to {auto,docx,pdf}  Target format for .docx inputs (pdf requires LibreOffice; default: auto)
   --watermarks {dim,keep-original}
                         dim removes white watermark halos & lowers opacity (default: dim)
   --dpi N               DPI when raster fallback or --mode raster runs (default: 220)
@@ -128,6 +136,7 @@ Options:
 2. **Deferred Paint-Time Stream Rewriter**: Tracks `q/Q` graphics state, affine CTM transforms, clip intersections (`W`/`W*`/`n`), color spaces (`DeviceGray`, `DeviceRGB`, `DeviceCMYK`, `ICCBased`, `Indexed`, `Separation`, `CalGray`/`CalRGB`), and a Z-ordered painted surface stack—resolving each element's role (`text`, `surface`, `border`) at paint time.
 3. **Vector Gradients, Inline Images, & Annotations**: Rewrites 2-stop `ShadingType` 2/3 gradients and `PatternType 2` CSS linear gradients in vector mode, promotes glare-heavy inline charts (`BI..ID..EI`), adapts `/Highlight`/`/Ink`/`/AP` annotations while preserving `/Link` hyperlinks, and falls back to in-process `pypdfium2` rendering only for unsupported mesh shadings or tiling patterns.
 4. **Perceptual OKLab Image & Scan Engine (`darkpdf_core/colors.py`, `darkpdf_core/images.py`)**: Distinguishes light-background scans/diagrams from natural photos, flattens uneven scan illumination, and applies a chunked 33³ OKLab 3D LUT with WCAG contrast verification.
+5. **OOXML `.docx` Engine (`darkpdf_core/docx_converter.py`)**: Parses Word XML parts (`document.xml`, `styles.xml`, `settings.xml`, `theme1.xml`, headers/footers, footnotes/endnotes, comments, charts) under Strict and Transitional OOXML schemas, maintains ECMA-376 child-element order so RTL Nastaliq shaping stays intact, resolves `themeColor`/`tblStylePr`/`basedOn` surfaces and highlights (`>= 7.0:1` contrast), dims VML/DrawingML watermarks, and clones adapted `word/media/*` assets per lighting context.
 
 ---
 
@@ -135,7 +144,7 @@ Options:
 
 ```bash
 pip install -e ".[dev]"
-pytest -v tests/test_suite.py
+pytest -v tests/
 python tests/verify_pdf.py --run-unit-tests
 ```
 

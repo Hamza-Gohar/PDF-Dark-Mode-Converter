@@ -922,17 +922,17 @@ class DarkModeConverter:
         return surface_stack[0]
 
     def _get_or_adapt_image(
-        self, pdf: pikepdf.Pdf, xobj: pikepdf.Stream, is_wm: bool
+        self, pdf: pikepdf.Pdf, xobj: pikepdf.Stream, is_wm: bool, container_orig_y: float = 1.0
     ) -> Tuple[pikepdf.Stream, str, float, float]:
-        """Adapt and cache Image XObject by (objgen, role); returns (stream, kind, orig_Y, mean_ink)."""
-        role_key = "wm" if is_wm else "normal"
+        """Adapt and cache Image XObject by (objgen, role, dark_container); returns (stream, kind, orig_Y, mean_ink)."""
+        role_key = "wm" if is_wm else ("dark" if container_orig_y < 0.35 else "normal")
         key = (xobj.objgen, role_key)
         cached = self._image_cache.get_item(key)
         if cached is not None:
             return cached
 
         pil_img = PdfImage(xobj).as_pil_image()
-        kind, orig_y = classify_pil_image(pil_img, is_watermark_hint=is_wm)
+        kind, orig_y = classify_pil_image(pil_img, is_watermark_hint=is_wm, container_orig_Y=container_orig_y)
 
         if kind == "watermark":
             pil_out = adapt_watermark_pil(pil_img, self.theme)
@@ -1449,12 +1449,12 @@ class DarkModeConverter:
 
                 if subtype == Name.Image:
                     img_bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], state.ctm), state.clip_bbox)
+                    icx = 0.5 * (img_bbox[0] + img_bbox[2])
+                    icy = 0.5 * (img_bbox[1] + img_bbox[3])
+                    img_bg_surf = self._lookup_surface(icx, icy, surface_stack)
                     is_mask = bool(xobj.get("/ImageMask", False))
                     if is_mask and state.raw_fill is not None:
-                        icx = 0.5 * (img_bbox[0] + img_bbox[2])
-                        icy = 0.5 * (img_bbox[1] + img_bbox[3])
-                        surf = self._lookup_surface(icx, icy, surface_stack)
-                        mapped = map_color(state.raw_fill, "text", self.theme, surf.mapped_rgb, surf.orig_Y)
+                        mapped = map_color(state.raw_fill, "text", self.theme, img_bg_surf.mapped_rgb, img_bg_surf.orig_Y)
                         emit_rg_if_needed(mapped)
                         out.append(inst)
                         continue
@@ -1464,7 +1464,9 @@ class DarkModeConverter:
                         out.append(inst)
                         continue
 
-                    new_img, kind, orig_y, mean_ink = self._get_or_adapt_image(pdf, xobj, is_wm=is_wm)
+                    new_img, kind, orig_y, mean_ink = self._get_or_adapt_image(
+                        pdf, xobj, is_wm=is_wm, container_orig_y=img_bg_surf.orig_Y
+                    )
                     new_name = Name(f"{xname}_{'wm' if is_wm else 'dm'}")
                     if "/XObject" not in resources:
                         resources[Name.XObject] = pikepdf.Dictionary()

@@ -1,7 +1,14 @@
-# Never commit PDF inputs, dark-mode outputs, or temporary files
+# Never commit PDF/DOCX inputs, dark-mode outputs, or temporary files
 *.pdf
 *.PDF
 *.tmp.pdf
+*.docx
+*.DOCX
+*.tmp.docx
+*.docm
+*.DOCM
+*.dotx
+*.DOTX
 
 # Python / Packaging
 __pycache__/

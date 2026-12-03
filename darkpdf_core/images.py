@@ -42,13 +42,18 @@ def estimate_mean_luminance(pil_img: Image.Image) -> float:
     return float(np.mean(_luma_709(comp)))
 
 
-def classify_pil_image(pil_img: Image.Image, is_watermark_hint: bool = False) -> Tuple[ImageKind, float]:
+def classify_pil_image(
+    pil_img: Image.Image,
+    is_watermark_hint: bool = False,
+    container_orig_Y: float = 1.0,
+) -> Tuple[ImageKind, float]:
     """Classify an image as watermark, scan_or_diagram, already_dark, or photo; returns (kind, mean_Y_wcag)."""
     rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
     small = _sample_for_analysis(rgba, 256)
     rgb = small[..., :3]
     alpha = small[..., 3]
     vis_mask = alpha > 0.08
+    trans_frac = float(np.mean(~vis_mask))
 
     if not np.any(vis_mask):
         return ("photo", 1.0)
@@ -60,6 +65,15 @@ def classify_pil_image(pil_img: Image.Image, is_watermark_hint: bool = False) ->
 
     if is_watermark_hint:
         return ("watermark", mean_y_wcag)
+
+    # Transparency-aware handling for equations, signatures, and icons
+    if trans_frac >= 0.15:
+        if container_orig_Y < 0.35 and mean_luma >= 0.65:
+            # White/light logo or icon placed over a dark container: keep light
+            return ("photo", mean_y_wcag)
+        if container_orig_Y >= 0.35 and mean_luma <= 0.45:
+            # Dark-ink transparent diagram / signature / MathType equation on light page
+            return ("scan_or_diagram", mean_y_wcag)
 
     # Border sampling (outer 8% frame)
     sh, sw = small.shape[:2]
@@ -73,8 +87,8 @@ def classify_pil_image(pil_img: Image.Image, is_watermark_hint: bool = False) ->
     border_vis = border_mask & vis_mask
     border_luma = float(np.median(_luma_709(rgb[border_vis]))) if np.any(border_vis) else mean_luma
 
-    # Guard already-dark graphics or dark-mode scans
-    if border_luma < 0.22 and mean_luma < 0.30:
+    # Guard already-dark opaque graphics or dark-mode scans (only when mostly opaque)
+    if trans_frac < 0.15 and border_luma < 0.22 and mean_luma < 0.30:
         return ("already_dark", mean_y_wcag)
 
     sat_vis = np.max(vis_rgb, axis=-1) - np.min(vis_rgb, axis=-1)
@@ -94,7 +108,7 @@ def classify_pil_image(pil_img: Image.Image, is_watermark_hint: bool = False) ->
     return ("photo", mean_y_wcag)
 
 
-def adapt_watermark_pil(pil_img: Image.Image, theme: Theme) -> Image.Image:
+def adapt_watermark_pil(pil_img: Image.Image, theme: Theme, alpha_scale: float = 1.0) -> Image.Image:
     """Convert watermark image to a halo-free low-contrast alpha mask in theme.watermark_tint."""
     rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
     rgb = rgba[..., :3]
@@ -113,6 +127,8 @@ def adapt_watermark_pil(pil_img: Image.Image, theme: Theme) -> Image.Image:
     else:
         # Transparent-background light/monochrome watermark
         ink = alpha
+
+    ink = np.clip(ink * alpha_scale, 0.0, 1.0)
 
     h, w = alpha.shape
     out = np.empty((h, w, 4), dtype=np.uint8)

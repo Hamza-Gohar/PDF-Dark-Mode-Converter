@@ -15,6 +15,7 @@ import pikepdf
 
 from .colors import THEMES, rgb_to_hex
 from .converter import DarkModeConverter
+from .docx_converter import DocxDarkModeConverter, EncryptedDocxError, export_docx_to_pdf
 
 DARK_SUFFIX = " (Dark Mode)"
 EXIT_OK = 0
@@ -23,8 +24,13 @@ EXIT_USAGE = 2
 EXIT_PASSWORD = 3
 
 
-def _collect_inputs(raw_inputs: List[str], force: bool) -> List[Path]:
-    """Expand files/directories into a deduplicated list of PDF paths."""
+def _collect_inputs(
+    raw_inputs: List[str],
+    force: bool,
+    to_fmt: str = "auto",
+    out_ext: str = "",
+) -> List[Path]:
+    """Expand files/directories into a deduplicated list of PDF and DOCX paths."""
     found: List[Path] = []
     seen: set[Path] = set()
     for item in raw_inputs:
@@ -33,14 +39,22 @@ def _collect_inputs(raw_inputs: List[str], force: bool) -> List[Path]:
             print(f"[warn] Path not found, skipping: {p}", file=sys.stderr)
             continue
         if p.is_dir():
-            candidates = sorted(p.glob("*.pdf")) + sorted(p.glob("*.PDF"))
+            candidates = (
+                sorted(p.glob("*.pdf"))
+                + sorted(p.glob("*.PDF"))
+                + sorted(p.glob("*.docx"))
+                + sorted(p.glob("*.DOCX"))
+            )
         else:
             candidates = [p]
         for cand in candidates:
+            if cand.name.startswith("~$"):
+                continue
             resolved = cand.resolve()
             if resolved in seen:
                 continue
-            if not force and cand.stem.endswith(DARK_SUFFIX):
+            is_docx_to_pdf = cand.suffix.lower() == ".docx" and (to_fmt == "pdf" or out_ext == ".pdf")
+            if not force and cand.stem.endswith(DARK_SUFFIX) and not is_docx_to_pdf:
                 continue
             seen.add(resolved)
             found.append(cand)
@@ -66,8 +80,10 @@ def _pick_files_desktop() -> Optional[tuple[List[str], Optional[str]]]:
                 "--file-selection",
                 "--multiple",
                 "--separator=\n",
-                "--title=Select PDF file(s) to convert to Dark Mode",
+                "--title=Select PDF or DOCX file(s) to convert to Dark Mode",
+                "--file-filter=Documents (*.pdf, *.docx) | *.pdf *.PDF *.docx *.DOCX",
                 "--file-filter=PDF documents (*.pdf) | *.pdf *.PDF",
+                "--file-filter=Word documents (*.docx) | *.docx *.DOCX",
             ],
             capture_output=True,
             text=True,
@@ -103,8 +119,13 @@ def _pick_files_desktop() -> Optional[tuple[List[str], Optional[str]]]:
         root = tk.Tk()
         root.withdraw()
         selected = filedialog.askopenfilenames(
-            title="Select PDF file(s) to convert to Dark Mode",
-            filetypes=[("PDF files", "*.pdf *.PDF"), ("All files", "*.*")],
+            title="Select PDF or DOCX file(s) to convert to Dark Mode",
+            filetypes=[
+                ("Documents", "*.pdf *.PDF *.docx *.DOCX"),
+                ("PDF files", "*.pdf *.PDF"),
+                ("Word files", "*.docx *.DOCX"),
+                ("All files", "*.*"),
+            ],
         )
         root.destroy()
         return (list(selected), "warm-charcoal")
@@ -112,18 +133,18 @@ def _pick_files_desktop() -> Optional[tuple[List[str], Optional[str]]]:
         return None
 
 
-def _default_output_path(inp: Path, out_dir: Optional[Path]) -> Path:
+def _default_output_path(inp: Path, out_dir: Optional[Path], target_ext: str) -> Path:
     stem = inp.stem if inp.stem.endswith(DARK_SUFFIX) else f"{inp.stem}{DARK_SUFFIX}"
     target_dir = out_dir if out_dir is not None else inp.parent
-    return target_dir / f"{stem}.pdf"
+    return target_dir / f"{stem}{target_ext}"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="darkpdf",
-        description="Convert any PDF (Urdu, Arabic, English, CJK, tables, diagrams, and scans) into eye-friendly dark mode.",
+        description="Convert PDF and DOCX documents (Urdu, Arabic, English, CJK, tables, diagrams, and scans) into eye-friendly dark mode.",
     )
-    parser.add_argument("inputs", nargs="*", help="PDF file(s) or folder(s) containing PDFs.")
+    parser.add_argument("inputs", nargs="*", help="PDF/DOCX file(s) or folder(s) containing PDFs/DOCXs.")
     parser.add_argument(
         "--theme",
         default="warm-charcoal",
@@ -134,7 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         default="auto",
         choices=["auto", "vector", "raster"],
-        help="Conversion engine: auto (vector + raster fallback), vector, or raster (default: auto).",
+        help="PDF conversion engine: auto (vector + raster fallback), vector, or raster (default: auto).",
+    )
+    parser.add_argument(
+        "--to",
+        default="auto",
+        choices=["auto", "docx", "pdf"],
+        help="Target format for .docx inputs: auto/docx (.docx) or pdf (requires LibreOffice). Default: auto.",
     )
     parser.add_argument(
         "--watermarks",
@@ -146,15 +173,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--dpi",
         type=int,
         default=220,
-        help="Rendering DPI for raster mode/fallback (default: 220).",
+        help="Rendering DPI for PDF raster mode/fallback (default: 220).",
     )
     parser.add_argument("--out", type=Path, default=None, help="Explicit output file path (single input only).")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write converted PDFs into.")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write converted files into.")
     parser.add_argument("--password", default=None, help="Password for encrypted PDFs.")
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing output files and include files already ending in '(Dark Mode).pdf'.",
+        help="Overwrite existing output files and include files already ending in '(Dark Mode)'.",
     )
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress per-file progress output.")
     parser.add_argument("--list-themes", action="store_true", help="Print available themes and exit.")
@@ -197,14 +224,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             chosen_theme = picked_theme
         used_gui = True
 
-    pdfs = _collect_inputs(raw_inputs, force=args.force)
-    if not pdfs:
-        print("No eligible PDF files found (use --force to include '*(Dark Mode).pdf').", file=sys.stderr)
+    out_ext_arg = args.out.suffix.lower() if args.out is not None else ""
+    docs = _collect_inputs(raw_inputs, force=args.force, to_fmt=args.to, out_ext=out_ext_arg)
+    if not docs:
+        print(
+            "No eligible PDF or DOCX files found (use --force to include '*(Dark Mode).*').",
+            file=sys.stderr,
+        )
         return EXIT_ERROR
 
-    if args.out is not None and len(pdfs) > 1:
-        print("[error] --out can only be used with a single input PDF (use --out-dir for batch).", file=sys.stderr)
+    if args.out is not None and len(docs) > 1:
+        print("[error] --out can only be used with a single input file (use --out-dir for batch).", file=sys.stderr)
         return EXIT_USAGE
+
+    if args.out is not None and args.to != "auto":
+        if args.to == "docx" and out_ext_arg and out_ext_arg != ".docx":
+            print(f"[error] --to docx conflicts with --out extension '{args.out.suffix}'.", file=sys.stderr)
+            return EXIT_USAGE
+        if args.to == "pdf" and out_ext_arg and out_ext_arg != ".pdf":
+            print(f"[error] --to pdf conflicts with --out extension '{args.out.suffix}'.", file=sys.stderr)
+            return EXIT_USAGE
+
+    for inp in docs:
+        inp_ext = inp.suffix.lower()
+        if inp_ext == ".pdf" and (args.to == "docx" or out_ext_arg == ".docx"):
+            print(f"[error] Cannot convert PDF input to .docx: {inp}", file=sys.stderr)
+            return EXIT_USAGE
 
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -212,9 +257,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     errors = 0
     password_errors = 0
     converted_paths: List[Path] = []
+    planned_outputs: set[Path] = set()
 
-    for inp in pdfs:
-        out_path = args.out if args.out is not None else _default_output_path(inp, args.out_dir)
+    for inp in docs:
+        inp_ext = inp.suffix.lower()
+        if inp_ext == ".docx":
+            want_pdf = (args.to == "pdf") or (args.to == "auto" and out_ext_arg == ".pdf")
+            target_ext = ".pdf" if want_pdf else ".docx"
+        elif inp_ext == ".pdf":
+            target_ext = ".pdf"
+        else:
+            print(f"[error] Unsupported input file type '{inp.suffix}': {inp}", file=sys.stderr)
+            errors += 1
+            continue
+
+        out_path = args.out if args.out is not None else _default_output_path(inp, args.out_dir, target_ext)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         if inp.resolve() == out_path.resolve():
@@ -222,9 +279,49 @@ def main(argv: Optional[List[str]] = None) -> int:
             errors += 1
             continue
 
+        resolved_out = out_path.resolve()
+        if resolved_out in planned_outputs:
+            print(f"[error] Output path collision in batch (skipping {inp.name}): {out_path}", file=sys.stderr)
+            errors += 1
+            continue
+        planned_outputs.add(resolved_out)
+
         if out_path.exists() and not args.force:
             if not args.quiet:
                 print(f"[skip] Output already exists (pass --force to overwrite): {out_path}")
+            continue
+
+        if inp_ext == ".docx":
+            docx_conv = DocxDarkModeConverter(theme_name=chosen_theme, watermarks=args.watermarks)
+            tmp_dark_docx: Optional[Path] = None
+            try:
+                if target_ext == ".pdf":
+                    tmp_dark_docx = out_path.with_suffix(".dark_export.tmp.docx")
+                    stats = docx_conv.convert(inp, tmp_dark_docx, force=args.force)
+                    export_docx_to_pdf(tmp_dark_docx, out_path)
+                else:
+                    stats = docx_conv.convert(inp, out_path, force=args.force)
+
+                converted_paths.append(out_path)
+                if not args.quiet:
+                    print(
+                        f"[ok] {inp.name} -> {out_path.name} "
+                        f"(parts={stats['parts_updated']}, images={stats['images_adapted']}, "
+                        f"skipped_dark={stats['skipped_dark']}, watermarks_dimmed={stats['watermarks_dimmed']}, "
+                        f"theme={chosen_theme})"
+                    )
+            except EncryptedDocxError as exc:
+                password_errors += 1
+                print(f"[error] {exc}: {inp}", file=sys.stderr)
+            except Exception as exc:
+                errors += 1
+                print(f"[error] Failed to convert {inp}: {exc}", file=sys.stderr)
+            finally:
+                if tmp_dark_docx is not None and tmp_dark_docx.exists():
+                    try:
+                        tmp_dark_docx.unlink()
+                    except OSError:
+                        pass
             continue
 
         converter = DarkModeConverter(
@@ -264,7 +361,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         zenity = shutil.which("zenity")
         if zenity:
             msg = "Converted to Dark Mode:\n" + "\n".join(str(p) for p in converted_paths[:10])
-            subprocess.run([zenity, "--info", "--title=Dark Mode PDF Complete", f"--text={msg}"], check=False)
+            subprocess.run([zenity, "--info", "--title=Dark Mode Conversion Complete", f"--text={msg}"], check=False)
 
     if errors:
         return EXIT_ERROR
