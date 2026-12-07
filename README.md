@@ -64,6 +64,33 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e .
 ```
 
+### Option 4: Global editable install (auto-picks up `git pull` & local edits)
+```bash
+uv tool install --editable /path/to/PDF-Dark-Mode-Converter
+# or with pipx:
+pipx install --editable /path/to/PDF-Dark-Mode-Converter
+```
+
+---
+
+## Updating & Reinstalling
+
+Whether you need to reinstall depends on how `darkpdf` was installed:
+
+| Install Type | Reinstall after update? | Command to update |
+|---|---|---|
+| **`uv tool install`** *(snapshot)* | **Yes** | `uv tool upgrade pdf-dark-mode-converter` (or `uv tool install --reinstall git+https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git`) |
+| **`pipx install`** *(snapshot)* | **Yes** | `pipx upgrade pdf-dark-mode-converter` |
+| **`pip install git+...`** *(non-editable)* | **Yes** | `pip install --upgrade --force-reinstall git+https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git` |
+| **`-e` / `--editable` clone or `./darkpdf`** | **No** *(code changes apply immediately; only re-run if `pyproject.toml` dependencies change)* | `git pull` (plus `pip install -e .` or `uv pip install -e .` if dependencies changed) |
+
+Check which install your shell is using at any time:
+```bash
+darkpdf --version
+which darkpdf        # Linux / macOS
+where darkpdf        # Windows
+```
+
 ---
 
 ## Usage
@@ -123,7 +150,8 @@ Options:
   --out-dir DIR         Output directory for batch conversion
   --password PASSWORD   Password for encrypted PDFs (prompts on TTY if omitted)
   --force               Overwrite existing outputs and re-process Dark Mode files
-  -q, --quiet           Suppress per-file progress logs
+  -q, --quiet           Suppress per-file progress and summary logs
+  --no-progress         Disable live terminal progress bar and ETA output
   --list-themes         Print theme hex values and exit
   --version             Show package version and exit
 ```

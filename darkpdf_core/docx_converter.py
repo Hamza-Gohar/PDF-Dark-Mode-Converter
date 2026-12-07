@@ -8,12 +8,14 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from lxml import etree
 from PIL import Image
@@ -32,6 +34,7 @@ from .colors import (
     wcag_luminance,
 )
 from .images import adapt_photo_pil, adapt_scan_or_diagram_pil, adapt_watermark_pil, classify_pil_image
+from .progress import ProgressUpdate
 
 
 class EncryptedDocxError(Exception):
@@ -784,7 +787,11 @@ class DocxDarkModeConverter:
         self.watermarks = watermarks
 
     def convert(
-        self, input_path: Path, output_path: Path, force: bool = False
+        self,
+        input_path: Path,
+        output_path: Path,
+        force: bool = False,
+        progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
     ) -> Dict[str, Any]:
         """Convert input .docx to dark-mode .docx atomically; returns conversion stats."""
         _check_encrypted_ole2(input_path)
@@ -800,6 +807,9 @@ class DocxDarkModeConverter:
         }
 
         try:
+            if progress_callback is not None:
+                progress_callback(ProgressUpdate("Scanning DOCX", 0, None))
+
             with zipfile.ZipFile(input_path, "r") as zin:
                 # Deduplicate zip entries (keep last if duplicate names exist)
                 entries: Dict[str, bytes] = {}
@@ -850,42 +860,51 @@ class DocxDarkModeConverter:
             # Set page background on word/document.xml
             self._set_document_background(doc_root, w_ns)
 
-            # Collect media context across XML parts
+            # Collect media context across XML parts and adapt images
             media_contexts, wm_media_paths = self._collect_media_contexts(entries, palette, style_info, w_ns, r_ns)
-            media_remap = self._adapt_media_entries(entries, media_contexts, wm_media_paths, stats)
+            media_remap = self._adapt_media_entries(
+                entries, media_contexts, wm_media_paths, stats, progress_callback=progress_callback
+            )
 
-            # Process document.xml + all WML parts
+            # Process document.xml + all processable WML/chart parts
+            extra_parts: List[Tuple[str, str]] = []
+            for part_name in sorted(entries.keys()):
+                kind = self._classify_extra_part(part_name)
+                if kind is not None:
+                    extra_parts.append((part_name, kind))
+
+            total_xml = 1 + len(extra_parts)
+            if progress_callback is not None:
+                progress_callback(ProgressUpdate("Converting XML", 0, total_xml))
+
             page_surf = Surface(mapped_rgb=self.theme.bg, orig_Y=1.0)
             self._process_wml_tree(doc_root, page_surf, palette, style_info, w_ns, is_wm_part=False)
             entries["word/document.xml"] = self._serialize_xml(doc_root)
             stats["parts_updated"] += 1
+            if progress_callback is not None:
+                progress_callback(ProgressUpdate("Converting XML", 1, total_xml))
 
-            for part_name in sorted(list(entries.keys())):
-                if not part_name.startswith("word/") or not part_name.endswith(".xml"):
-                    continue
-                if part_name in ("word/document.xml", "word/styles.xml", "word/settings.xml") or part_name.startswith("word/theme/"):
-                    continue
-                if re.match(r"word/charts/chart\d+\.xml$", part_name):
+            for idx, (part_name, kind) in enumerate(extra_parts):
+                if kind == "chart":
                     c_root = etree.fromstring(entries[part_name], XML_PARSER)
                     self._process_chart_tree(c_root, palette)
                     entries[part_name] = self._serialize_xml(c_root)
-                    stats["parts_updated"] += 1
-                    continue
-                if any(
-                    part_name.startswith(p)
-                    for p in ("word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments", "word/numbering")
-                ):
+                else:
                     p_root = etree.fromstring(entries[part_name], XML_PARSER)
                     is_hf = part_name.startswith(("word/header", "word/footer"))
                     self._process_wml_tree(p_root, page_surf, palette, style_info, w_ns, is_wm_part=is_hf)
                     entries[part_name] = self._serialize_xml(p_root)
-                    stats["parts_updated"] += 1
+                stats["parts_updated"] += 1
+                if progress_callback is not None:
+                    progress_callback(ProgressUpdate("Converting XML", 2 + idx, total_xml))
 
             # Update .rels targets if any media was cloned or converted to PNG
             if media_remap:
                 self._apply_media_rels_updates(entries, media_remap)
 
             stats["vector_pages"] = 1
+            if progress_callback is not None:
+                progress_callback(ProgressUpdate("Writing DOCX", 0, None))
             with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
                 for fname, raw_bytes in entries.items():
                     zout.writestr(fname, raw_bytes)
@@ -897,6 +916,21 @@ class DocxDarkModeConverter:
                     tmp_path.unlink()
                 except OSError:
                     pass
+
+    @staticmethod
+    def _classify_extra_part(part_name: str) -> Optional[str]:
+        if not part_name.startswith("word/") or not part_name.endswith(".xml"):
+            return None
+        if part_name in ("word/document.xml", "word/styles.xml", "word/settings.xml") or part_name.startswith("word/theme/"):
+            return None
+        if re.match(r"word/charts/chart\d+\.xml$", part_name):
+            return "chart"
+        if any(
+            part_name.startswith(p)
+            for p in ("word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments", "word/numbering")
+        ):
+            return "wml"
+        return None
 
     def _serialize_xml(self, root: etree._Element) -> bytes:
         return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
@@ -1954,6 +1988,7 @@ class DocxDarkModeConverter:
         contexts: Dict[Tuple[str, bool, bool], List[Tuple[str, str]]],
         wm_media_paths: set,
         stats: Dict[str, Any],
+        progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
     ) -> Dict[Tuple[str, str], str]:
         """Adapt word/media/* images per context without corrupting shared targets; returns (rel_path, rId) -> new_target."""
         remap: Dict[Tuple[str, str], str] = {}
@@ -1962,64 +1997,72 @@ class DocxDarkModeConverter:
             seen_paths[mpath] = seen_paths.get(mpath, 0) + 1
 
         wm_dimmed_paths: set = set()
-        for (mpath, is_wm, dark_bg), refs in contexts.items():
-            ext = Path(mpath).suffix.lower()
-            if ext not in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif"):
-                continue
+        total_media = len(contexts)
+        if progress_callback is not None and total_media > 0:
+            progress_callback(ProgressUpdate("Adapting images", 0, total_media))
+
+        for item_idx, ((mpath, is_wm, dark_bg), refs) in enumerate(contexts.items()):
             try:
-                pil_in = Image.open(io.BytesIO(entries[mpath]))
-                pil_in.load()
-            except Exception:
-                continue
+                ext = Path(mpath).suffix.lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif"):
+                    continue
+                try:
+                    pil_in = Image.open(io.BytesIO(entries[mpath]))
+                    pil_in.load()
+                except Exception:
+                    continue
 
-            do_wm = is_wm and (self.watermarks == "dim")
-            if is_wm and self.watermarks == "keep-original":
-                continue
+                do_wm = is_wm and (self.watermarks == "dim")
+                if is_wm and self.watermarks == "keep-original":
+                    continue
 
-            kind, _ = classify_pil_image(
-                pil_in,
-                is_watermark_hint=do_wm,
-                container_orig_Y=(0.05 if dark_bg else 1.0),
-            )
-            if kind == "already_dark":
-                continue
+                kind, _ = classify_pil_image(
+                    pil_in,
+                    is_watermark_hint=do_wm,
+                    container_orig_Y=(0.05 if dark_bg else 1.0),
+                )
+                if kind == "already_dark":
+                    continue
 
-            if kind == "watermark":
-                pil_out = adapt_watermark_pil(pil_in, self.theme, alpha_scale=0.14)
-                out_ext = ".png"
-                wm_dimmed_paths.add(mpath)
-            elif kind == "scan_or_diagram":
-                pil_out = adapt_scan_or_diagram_pil(pil_in, self.theme, is_scan_like=min(pil_in.width, pil_in.height) >= 900)
-                out_ext = ".png" if pil_out.mode == "RGBA" else (".jpg" if ext in (".jpg", ".jpeg") else ".png")
-            else:
-                pil_out = adapt_photo_pil(pil_in, max_luma=0.90)
-                out_ext = ".png" if pil_out.mode == "RGBA" else (".jpg" if ext in (".jpg", ".jpeg") else ".png")
+                if kind == "watermark":
+                    pil_out = adapt_watermark_pil(pil_in, self.theme, alpha_scale=0.14)
+                    out_ext = ".png"
+                    wm_dimmed_paths.add(mpath)
+                elif kind == "scan_or_diagram":
+                    pil_out = adapt_scan_or_diagram_pil(pil_in, self.theme, is_scan_like=min(pil_in.width, pil_in.height) >= 900)
+                    out_ext = ".png" if pil_out.mode == "RGBA" else (".jpg" if ext in (".jpg", ".jpeg") else ".png")
+                else:
+                    pil_out = adapt_photo_pil(pil_in, max_luma=0.90)
+                    out_ext = ".png" if pil_out.mode == "RGBA" else (".jpg" if ext in (".jpg", ".jpeg") else ".png")
 
-            buf = io.BytesIO()
-            if out_ext == ".jpg":
-                pil_out.convert("RGB").save(buf, format="JPEG", quality=90, subsampling=0, optimize=True)
-            else:
-                pil_out.save(buf, format="PNG", optimize=True)
-            out_bytes = buf.getvalue()
-            stats["images_adapted"] += 1
+                buf = io.BytesIO()
+                if out_ext == ".jpg":
+                    pil_out.convert("RGB").save(buf, format="JPEG", quality=90, subsampling=0, optimize=True)
+                else:
+                    pil_out.save(buf, format="PNG", optimize=True)
+                out_bytes = buf.getvalue()
+                stats["images_adapted"] += 1
 
-            need_clone = seen_paths.get(mpath, 1) > 1 or out_ext != ext
-            if not need_clone:
-                entries[mpath] = out_bytes
-            else:
-                stem = Path(mpath).stem
-                role_tag = "wm" if kind == "watermark" else ("dk" if dark_bg else "dm")
-                new_path = f"word/media/{stem}_{role_tag}{out_ext}"
-                idx = 1
-                while new_path in entries and new_path != mpath:
-                    idx += 1
-                    new_path = f"word/media/{stem}_{role_tag}_{idx}{out_ext}"
-                entries[new_path] = out_bytes
-                for rpath, rid in refs:
-                    # Compute target path relative to the XML part owning this .rels file
-                    part_dir = posixpath.dirname(posixpath.dirname(rpath))
-                    rel_target = posixpath.relpath(new_path, part_dir or ".")
-                    remap[(rpath, rid)] = rel_target
+                need_clone = seen_paths.get(mpath, 1) > 1 or out_ext != ext
+                if not need_clone:
+                    entries[mpath] = out_bytes
+                else:
+                    stem = Path(mpath).stem
+                    role_tag = "wm" if kind == "watermark" else ("dk" if dark_bg else "dm")
+                    new_path = f"word/media/{stem}_{role_tag}{out_ext}"
+                    idx = 1
+                    while new_path in entries and new_path != mpath:
+                        idx += 1
+                        new_path = f"word/media/{stem}_{role_tag}_{idx}{out_ext}"
+                    entries[new_path] = out_bytes
+                    for rpath, rid in refs:
+                        # Compute target path relative to the XML part owning this .rels file
+                        part_dir = posixpath.dirname(posixpath.dirname(rpath))
+                        rel_target = posixpath.relpath(new_path, part_dir or ".")
+                        remap[(rpath, rid)] = rel_target
+            finally:
+                if progress_callback is not None:
+                    progress_callback(ProgressUpdate("Adapting images", item_idx + 1, total_media))
 
         stats["watermarks_dimmed"] = len(wm_dimmed_paths)
         return remap
@@ -2055,7 +2098,47 @@ class DocxDarkModeConverter:
                 entries["[Content_Types].xml"] = self._serialize_xml(ct_root)
 
 
-def export_docx_to_pdf(docx_path: Path, pdf_out_path: Path, timeout: int = 120) -> None:
+def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate LibreOffice launcher and any child soffice.bin workers cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=3.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def export_docx_to_pdf(
+    docx_path: Path,
+    pdf_out_path: Path,
+    timeout: int = 120,
+    progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
+) -> None:
     """Export an already-converted dark-mode .docx to .pdf via isolated headless LibreOffice."""
     soffice = shutil.which("libreoffice") or shutil.which("soffice")
     if not soffice:
@@ -2063,10 +2146,12 @@ def export_docx_to_pdf(docx_path: Path, pdf_out_path: Path, timeout: int = 120) 
             "Exporting .docx directly to .pdf requires LibreOffice (`libreoffice` / `soffice`) on PATH."
         )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tp = Path(tmpdir)
         prof_dir = tp / "lo_profile"
         out_dir = tp / "lo_out"
+        stdout_log = tp / "lo_stdout.log"
+        stderr_log = tp / "lo_stderr.log"
         prof_dir.mkdir()
         out_dir.mkdir()
 
@@ -2082,10 +2167,40 @@ def export_docx_to_pdf(docx_path: Path, pdf_out_path: Path, timeout: int = 120) 
             str(out_dir),
             str(docx_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+        popen_kwargs: Dict[str, Any] = {}
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        elif os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+        start = time.perf_counter()
+        if progress_callback is not None:
+            progress_callback(ProgressUpdate("Exporting PDF (LibreOffice)", 0, None))
+
+        with open(stdout_log, "wb") as f_out, open(stderr_log, "wb") as f_err:
+            proc = subprocess.Popen(cmd, stdout=f_out, stderr=f_err, **popen_kwargs)
+            try:
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+                    if (time.perf_counter() - start) >= timeout:
+                        _terminate_process_tree(proc)
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    time.sleep(0.2)
+                    if progress_callback is not None:
+                        progress_callback(ProgressUpdate("Exporting PDF (LibreOffice)", 0, None))
+            except BaseException:
+                if proc.poll() is None:
+                    _terminate_process_tree(proc)
+                raise
+
         pdfs = list(out_dir.glob("*.pdf"))
-        if res.returncode != 0 or not pdfs:
-            raise RuntimeError(f"LibreOffice PDF export failed: {res.stderr or res.stdout}")
+        if rc != 0 or not pdfs:
+            err_msg = stderr_log.read_text(encoding="utf-8", errors="replace").strip()
+            out_msg = stdout_log.read_text(encoding="utf-8", errors="replace").strip()
+            raise RuntimeError(f"LibreOffice PDF export failed: {err_msg or out_msg}")
         tmp_pdf = pdf_out_path.with_suffix(".tmp.pdf")
         shutil.copyfile(pdfs[0], tmp_pdf)
         tmp_pdf.replace(pdf_out_path)

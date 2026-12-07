@@ -8,7 +8,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pikepdf
@@ -25,6 +25,7 @@ from .images import (
     has_bright_glare,
     make_pdf_image_xobject,
 )
+from .progress import ProgressUpdate
 
 Matrix = Tuple[float, float, float, float, float, float]
 BBox = Tuple[float, float, float, float]
@@ -352,7 +353,13 @@ class DarkModeConverter:
         self._pattern_cache.clear()
         self._inline_counter = 0
 
-    def convert(self, input_path: Path, output_path: Path, password: Optional[str] = None) -> Dict[str, Any]:
+    def convert(
+        self,
+        input_path: Path,
+        output_path: Path,
+        password: Optional[str] = None,
+        progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
+    ) -> Dict[str, Any]:
         """Convert input_path PDF and write atomically to output_path."""
         self._reset_caches()
         tmp_path = output_path.with_suffix(".tmp.pdf")
@@ -365,40 +372,47 @@ class DarkModeConverter:
                 open_kwargs["password"] = password
 
             with pikepdf.open(input_path, **open_kwargs) as pdf:
-                if len(pdf.pages) == 0:
+                total_pages = len(pdf.pages)
+                if total_pages == 0:
                     raise ValueError("Input PDF contains 0 pages.")
-                stats["pages"] = len(pdf.pages)
+                stats["pages"] = total_pages
 
                 if self.watermarks == "dim" and self.mode != "raster":
+                    if progress_callback is not None:
+                        progress_callback(ProgressUpdate("Scanning watermarks", 0, None))
                     self._prescan_watermarks(pdf)
                     stats["watermarks_dimmed"] = len(self._watermark_objgens)
+
+                if progress_callback is not None:
+                    progress_callback(ProgressUpdate("Converting", 0, total_pages))
 
                 for page_idx, page in enumerate(pdf.pages):
                     if self.mode == "raster":
                         if self._is_page_already_dark(page):
                             stats["skipped_dark"] += 1
-                            continue
-                        if pdfium_doc is None:
-                            pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
-                        self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx)
-                        stats["raster_pages"] += 1
-                        continue
+                        else:
+                            if pdfium_doc is None:
+                                pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
+                            self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx)
+                            stats["raster_pages"] += 1
+                    else:
+                        analysis = self._analyze_page(page)
+                        if analysis.is_already_dark:
+                            stats["skipped_dark"] += 1
+                        elif self.mode == "auto" and analysis.has_unsupported_complex:
+                            if pdfium_doc is None:
+                                pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
+                            self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx)
+                            stats["raster_pages"] += 1
+                        else:
+                            self._convert_vector_page(pdf, page)
+                            stats["vector_pages"] += 1
 
-                    analysis = self._analyze_page(page)
-                    if analysis.is_already_dark:
-                        stats["skipped_dark"] += 1
-                        continue
+                    if progress_callback is not None:
+                        progress_callback(ProgressUpdate("Converting", page_idx + 1, total_pages))
 
-                    if self.mode == "auto" and analysis.has_unsupported_complex:
-                        if pdfium_doc is None:
-                            pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
-                        self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx)
-                        stats["raster_pages"] += 1
-                        continue
-
-                    self._convert_vector_page(pdf, page)
-                    stats["vector_pages"] += 1
-
+                if progress_callback is not None:
+                    progress_callback(ProgressUpdate("Saving PDF", 0, None))
                 pdf.save(tmp_path, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate)
 
             tmp_path.replace(output_path)

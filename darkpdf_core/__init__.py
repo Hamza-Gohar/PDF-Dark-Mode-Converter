@@ -3,6 +3,7 @@
 from .colors import THEMES, Theme, get_theme
 from .converter import DarkModeConverter
 from .docx_converter import DocxDarkModeConverter, EncryptedDocxError
+from .progress import ProgressUpdate
 
 __version__ = "0.3.0"
 __all__ = [
@@ -12,5 +13,6 @@ __all__ = [
     "DarkModeConverter",
     "DocxDarkModeConverter",
     "EncryptedDocxError",
+    "ProgressUpdate",
     "__version__",
 ]

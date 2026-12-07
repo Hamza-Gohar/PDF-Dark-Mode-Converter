@@ -16,6 +16,7 @@ import pikepdf
 from .colors import THEMES, rgb_to_hex
 from .converter import DarkModeConverter
 from .docx_converter import DocxDarkModeConverter, EncryptedDocxError, export_docx_to_pdf
+from .progress import TerminalProgress
 
 DARK_SUFFIX = " (Dark Mode)"
 EXIT_OK = 0
@@ -184,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite existing output files and include files already ending in '(Dark Mode)'.",
     )
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress per-file progress output.")
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable live terminal progress and ETA display.",
+    )
     parser.add_argument("--list-themes", action="store_true", help="Print available themes and exit.")
     parser.add_argument("--version", action="store_true", help="Print version and exit.")
     return parser
@@ -258,8 +264,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     password_errors = 0
     converted_paths: List[Path] = []
     planned_outputs: set[Path] = set()
+    reporter = TerminalProgress(enabled=(not args.quiet) and (not args.no_progress))
+    reporter.begin_batch(len(docs))
+    progress_cb = reporter if reporter.enabled else None
 
-    for inp in docs:
+    for file_idx, inp in enumerate(docs, start=1):
         inp_ext = inp.suffix.lower()
         if inp_ext == ".docx":
             want_pdf = (args.to == "pdf") or (args.to == "auto" and out_ext_arg == ".pdf")
@@ -267,6 +276,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif inp_ext == ".pdf":
             target_ext = ".pdf"
         else:
+            reporter.clear()
             print(f"[error] Unsupported input file type '{inp.suffix}': {inp}", file=sys.stderr)
             errors += 1
             continue
@@ -275,21 +285,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         if inp.resolve() == out_path.resolve():
+            reporter.clear()
             print(f"[error] Refusing to overwrite input file in place: {inp}", file=sys.stderr)
             errors += 1
             continue
 
         resolved_out = out_path.resolve()
         if resolved_out in planned_outputs:
+            reporter.clear()
             print(f"[error] Output path collision in batch (skipping {inp.name}): {out_path}", file=sys.stderr)
             errors += 1
             continue
         planned_outputs.add(resolved_out)
 
         if out_path.exists() and not args.force:
+            reporter.clear()
             if not args.quiet:
-                print(f"[skip] Output already exists (pass --force to overwrite): {out_path}")
+                print(f"[skip] Output already exists (pass --force to overwrite): {out_path}", flush=True)
             continue
+
+        reporter.begin_file(file_idx, inp.name)
 
         if inp_ext == ".docx":
             docx_conv = DocxDarkModeConverter(theme_name=chosen_theme, watermarks=args.watermarks)
@@ -297,26 +312,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 if target_ext == ".pdf":
                     tmp_dark_docx = out_path.with_suffix(".dark_export.tmp.docx")
-                    stats = docx_conv.convert(inp, tmp_dark_docx, force=args.force)
-                    export_docx_to_pdf(tmp_dark_docx, out_path)
+                    stats = docx_conv.convert(inp, tmp_dark_docx, force=args.force, progress_callback=progress_cb)
+                    export_docx_to_pdf(tmp_dark_docx, out_path, progress_callback=progress_cb)
                 else:
-                    stats = docx_conv.convert(inp, out_path, force=args.force)
+                    stats = docx_conv.convert(inp, out_path, force=args.force, progress_callback=progress_cb)
 
+                reporter.clear()
                 converted_paths.append(out_path)
                 if not args.quiet:
                     print(
                         f"[ok] {inp.name} -> {out_path.name} "
                         f"(parts={stats['parts_updated']}, images={stats['images_adapted']}, "
                         f"skipped_dark={stats['skipped_dark']}, watermarks_dimmed={stats['watermarks_dimmed']}, "
-                        f"theme={chosen_theme})"
+                        f"theme={chosen_theme})",
+                        flush=True,
                     )
             except EncryptedDocxError as exc:
+                reporter.clear()
                 password_errors += 1
                 print(f"[error] {exc}: {inp}", file=sys.stderr)
             except Exception as exc:
+                reporter.clear()
                 errors += 1
                 print(f"[error] Failed to convert {inp}: {exc}", file=sys.stderr)
             finally:
+                reporter.clear()
                 if tmp_dark_docx is not None and tmp_dark_docx.exists():
                     try:
                         tmp_dark_docx.unlink()
@@ -334,28 +354,44 @@ def main(argv: Optional[List[str]] = None) -> int:
         pw = args.password
         try:
             try:
-                stats = converter.convert(inp, out_path, password=pw)
+                stats = converter.convert(inp, out_path, password=pw, progress_callback=progress_cb)
             except pikepdf.PasswordError:
                 if pw is None and sys.stdin.isatty():
-                    pw = getpass.getpass(f"Password for {inp.name}: ")
-                    stats = converter.convert(inp, out_path, password=pw)
+                    reporter.clear()
+                    reporter.pause()
+                    try:
+                        pw = getpass.getpass(f"Password for {inp.name}: ")
+                    except (EOFError, KeyboardInterrupt):
+                        print(file=sys.stderr)
+                        pw = None
+                    finally:
+                        reporter.resume()
+                    if pw is None:
+                        raise
+                    stats = converter.convert(inp, out_path, password=pw, progress_callback=progress_cb)
                 else:
                     raise
 
+            reporter.clear()
             converted_paths.append(out_path)
             if not args.quiet:
                 print(
                     f"[ok] {inp.name} -> {out_path.name} "
                     f"(pages={stats['pages']}, vector={stats['vector_pages']}, "
                     f"raster={stats['raster_pages']}, skipped_dark={stats['skipped_dark']}, "
-                    f"watermarks_dimmed={stats['watermarks_dimmed']}, theme={chosen_theme})"
+                    f"watermarks_dimmed={stats['watermarks_dimmed']}, theme={chosen_theme})",
+                    flush=True,
                 )
         except pikepdf.PasswordError:
+            reporter.clear()
             password_errors += 1
             print(f"[error] Encrypted PDF requires a valid --password: {inp}", file=sys.stderr)
         except Exception as exc:
+            reporter.clear()
             errors += 1
             print(f"[error] Failed to convert {inp}: {exc}", file=sys.stderr)
+        finally:
+            reporter.clear()
 
     if used_gui and converted_paths:
         zenity = shutil.which("zenity")
