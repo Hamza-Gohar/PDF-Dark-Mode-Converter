@@ -6,7 +6,9 @@
 
 Convert any PDF or Word (`.docx`) document—textbooks, academic papers, Urdu/Arabic Nastaliq RTL documents, CJK/Devanagari books, complex tables, charts, UI slides, and scanned documents—into an eye-friendly dark-mode PDF or editable dark-mode `.docx` without breaking fonts, ligatures, diacritics, layout, bookmarks, or searchable text.
 
-![PDF Dark Mode Converter before and after comparison showing Urdu RTL, CJK, Devanagari, math, zebra tables, gradients, and curved diagrams](assets/before-after-dark-mode.png)
+![Real PDF Dark Mode Converter before and after comparison using public-domain RTL Urdu/Arabic typography and CC BY 4.0 two-column academic diagrams and tables](assets/before-after-dark-mode.png)
+
+*Preview documents converted with `darkpdf`: [Library of Congress Urdu Romanization Table](https://www.loc.gov/catdir/cpso/romanization/urdu.pdf) (Public Domain) and Jiang et al., [Mistral 7B (arXiv:2310.06825)](https://arxiv.org/abs/2310.06825) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).*
 
 ---
 
@@ -28,7 +30,7 @@ Most PDF dark-mode extensions and simple inverters invert raw RGB values (`1 - x
 
 ## Eye-Comfort Themes
 
-![Comparison of Original Light PDF, Warm Charcoal theme, and Sepia Night theme](assets/themes-comparison.png)
+![Real output comparison of Original Light PDF against warm-charcoal, sepia-night, and midnight-slate themes on color charts and tables](assets/themes-comparison.png)
 
 | Theme Flag | Canvas | Body Ink | Best For |
 |---|---|---|---|

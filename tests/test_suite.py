@@ -32,7 +32,7 @@ from darkpdf_core.colors import (
     wcag_contrast,
 )
 from darkpdf_core.converter import DarkModeConverter
-from darkpdf_core.images import make_pdf_image_xobject
+from darkpdf_core.images import adapt_scan_or_diagram_pil, classify_pil_image, make_pdf_image_xobject
 from tests.verify_pdf import audit_pdf_pixels
 
 
@@ -132,6 +132,18 @@ def test_tables_scaled_borders_diagrams_and_white_icons(tmp_path: Path) -> None:
     # White curved icon inside dark banner around x=60..85, y=792-395..792-360
     icon_crop = arr[395:435, 55:90]
     assert np.max(icon_crop) > 190, "White icon inside dark banner vanished!"
+
+    # Transparent-margin diagram with discrete colored boxes + black labels over light paper -> scan_or_diagram
+    diag = Image.new("RGBA", (240, 140), (0, 0, 0, 0))
+    d_draw = ImageDraw.Draw(diag)
+    d_draw.rectangle([30, 20, 210, 95], fill=(245, 195, 110, 255), outline=(25, 25, 25, 255), width=2)
+    d_draw.rectangle([45, 35, 195, 80], fill=(255, 255, 255, 255))
+    d_draw.rectangle([40, 105, 200, 122], fill=(20, 20, 20, 255))  # black caption label over transparent margin
+    kind_tr, _ = classify_pil_image(diag, container_orig_Y=1.0)
+    assert kind_tr == "scan_or_diagram"
+    adapted_tr = adapt_scan_or_diagram_pil(diag, get_theme("warm-charcoal"))
+    tr_arr = np.asarray(adapted_tr.convert("RGBA"))
+    assert float(tr_arr[110, 100, :3].mean()) > 160, "Black caption label on transparent diagram stayed dark!"
 
 
 def test_inherited_boxes_rotate_shading_pattern_type3_inline_annots(tmp_path: Path) -> None:

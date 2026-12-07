@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import zlib
+from functools import lru_cache
 from typing import Literal, Optional, Tuple
 
 import numpy as np
 import pikepdf
 from PIL import Image, ImageFilter
 
-from .colors import Theme, apply_lut, build_raster_lut, srgb_to_linear
+from .colors import Theme, build_raster_lut, srgb_to_linear
 
 ImageKind = Literal["watermark", "scan_or_diagram", "already_dark", "photo"]
 
@@ -26,17 +27,33 @@ def _wcag_y_array(rgb: np.ndarray) -> np.ndarray:
     return 0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2]
 
 
-def _sample_for_analysis(rgba: np.ndarray, max_dim: int = 256) -> np.ndarray:
-    """Downsample RGBA array cleanly for fast image classification."""
-    h, w = rgba.shape[:2]
-    step = max(1, max(h, w) // max_dim)
-    return rgba[::step, ::step]
+def _resized_rgba_sample(pil_img: Image.Image, max_dim: int = 256) -> np.ndarray:
+    """Downsample PIL image before converting to float32 RGBA to avoid multi-hundred-MB spikes."""
+    w, h = pil_img.size
+    if w <= 0 or h <= 0:
+        return np.zeros((1, 1, 4), dtype=np.float32)
+    step = max(1, max(w, h) // max_dim)
+    if step > 1:
+        nw = max(1, w // step)
+        nh = max(1, h // step)
+        small_pil = pil_img.resize((nw, nh), Image.Resampling.NEAREST)
+    else:
+        small_pil = pil_img
+    return np.asarray(small_pil.convert("RGBA"), dtype=np.float32) / 255.0
+
+
+@lru_cache(maxsize=8)
+def _build_pil_lut(theme_name: str) -> ImageFilter.Color3DLUT:
+    """Build C-accelerated Pillow 3D LUT matching build_raster_lut(theme_name)."""
+    lut = build_raster_lut(theme_name)
+    # PIL Color3DLUT traverses R outer, G middle, B inner -> transpose (2, 1, 0, 3) matches apply_lut
+    table = np.transpose(lut, (2, 1, 0, 3)).reshape(-1).tolist()
+    return ImageFilter.Color3DLUT(lut.shape[0], table)
 
 
 def estimate_mean_luminance(pil_img: Image.Image) -> float:
     """Estimate mean perceptual sRGB luma [0, 1] of visible pixels (composited on white)."""
-    rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
-    small = _sample_for_analysis(rgba, 128)
+    small = _resized_rgba_sample(pil_img, 128)
     alpha = small[..., 3:4]
     comp = small[..., :3] * alpha + (1.0 - alpha)
     return float(np.mean(_luma_709(comp)))
@@ -48,8 +65,7 @@ def classify_pil_image(
     container_orig_Y: float = 1.0,
 ) -> Tuple[ImageKind, float]:
     """Classify an image as watermark, scan_or_diagram, already_dark, or photo; returns (kind, mean_Y_wcag)."""
-    rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
-    small = _sample_for_analysis(rgba, 256)
+    small = _resized_rgba_sample(pil_img, 256)
     rgb = small[..., :3]
     alpha = small[..., 3]
     vis_mask = alpha > 0.08
@@ -93,6 +109,7 @@ def classify_pil_image(
 
     sat_vis = np.max(vis_rgb, axis=-1) - np.min(vis_rgb, axis=-1)
     white_frac = float(np.mean((luma_vis > 0.82) & (sat_vis < 0.14)))
+    paper_frac = float(np.mean((luma_vis > 0.66) & (sat_vis < 0.18)))
     dark_ink_frac = float(np.mean((luma_vis < 0.38) & (sat_vis < 0.22)))
 
     # Quantized unique color count (16 levels per channel)
@@ -100,8 +117,18 @@ def classify_pil_image(
     packed = (quant[:, 0].astype(np.int32) << 8) | (quant[:, 1].astype(np.int32) << 4) | quant[:, 2].astype(np.int32)
     unique_q = int(np.unique(packed).size)
 
-    if (white_frac >= 0.55 and unique_q <= 180) or (
-        white_frac >= 0.45 and border_luma >= 0.78 and (white_frac + dark_ink_frac) >= 0.72
+    effective_light_frac = trans_frac + (1.0 - trans_frac) * white_frac
+    if (
+        (white_frac >= 0.55 and unique_q <= 180)
+        or (white_frac >= 0.45 and border_luma >= 0.78 and (white_frac + dark_ink_frac) >= 0.72)
+        or (paper_frac >= 0.65 and border_luma >= 0.72 and unique_q <= 80 and (paper_frac + dark_ink_frac) >= 0.78)
+        or (
+            container_orig_Y >= 0.35
+            and trans_frac >= 0.10
+            and effective_light_frac >= 0.48
+            and unique_q <= 180
+            and dark_ink_frac >= 0.015
+        )
     ):
         return ("scan_or_diagram", mean_y_wcag)
 
@@ -139,53 +166,63 @@ def adapt_watermark_pil(pil_img: Image.Image, theme: Theme, alpha_scale: float =
     return Image.fromarray(out, mode="RGBA")
 
 
-def _normalize_scan_paper(rgb: np.ndarray) -> np.ndarray:
-    """Gently flatten uneven paper illumination on camera/scanner pages without washing boxes."""
-    h, w = rgb.shape[:2]
-    luma = _luma_709(rgb)
-    bright = luma[luma > 0.65]
+def _normalize_scan_paper_rgb(pil_rgb: Image.Image) -> Image.Image:
+    """Gently flatten uneven paper illumination on camera/scanner pages in bounded memory."""
+    w, h = pil_rgb.size
+    sample_rgb = _resized_rgba_sample(pil_rgb, 320)[..., :3]
+    sample_luma = _luma_709(sample_rgb)
+    bright = sample_luma[sample_luma > 0.65]
     if bright.size < 64 or float(np.std(bright)) <= 0.045:
-        return rgb
+        return pil_rgb
 
-    # Downsample 4x, estimate paper brightness via MaxFilter + GaussianBlur
     scale = max(1, min(h, w) // 320)
-    small_pil = Image.fromarray(np.clip(rgb * 255.0, 0, 255).astype(np.uint8)).resize(
-        (max(8, w // scale), max(8, h // scale)), Image.Resampling.BILINEAR
-    )
+    small_pil = pil_rgb.resize((max(8, w // scale), max(8, h // scale)), Image.Resampling.BILINEAR)
     paper_est = small_pil.filter(ImageFilter.MaxFilter(size=9)).filter(ImageFilter.GaussianBlur(radius=6))
-    paper_full = np.asarray(paper_est.resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-    paper_safe = np.maximum(paper_full, 0.48)
+    paper_full_pil = paper_est.resize((w, h), Image.Resampling.BILINEAR)
 
-    # Apply correction smoothly only on lighter paper pixels (preserve dark boxes/photos)
-    weight = np.clip((luma - 0.45) / 0.35, 0.0, 1.0)[..., None]
-    gain = np.clip(0.95 / paper_safe, 0.72, 1.28)
-    corrected = rgb * (1.0 - weight + weight * gain)
-    return np.clip(corrected, 0.0, 1.0)
+    rgb_arr = np.asarray(pil_rgb, dtype=np.uint8)
+    paper_arr = np.asarray(paper_full_pil, dtype=np.uint8)
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    strip_rows = 256
+    for y0 in range(0, h, strip_rows):
+        y1 = min(h, y0 + strip_rows)
+        chunk = rgb_arr[y0:y1].astype(np.float32) / 255.0
+        p_chunk = np.maximum(paper_arr[y0:y1].astype(np.float32) / 255.0, 0.48)
+        luma = _luma_709(chunk)
+        weight = np.clip((luma - 0.45) / 0.35, 0.0, 1.0)[..., None]
+        gain = np.clip(0.95 / p_chunk, 0.72, 1.28)
+        corrected = np.clip(chunk * (1.0 - weight + weight * gain), 0.0, 1.0)
+        out[y0:y1] = np.clip(np.round(corrected * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
 
 
 def adapt_scan_or_diagram_pil(pil_img: Image.Image, theme: Theme, is_scan_like: bool = False) -> Image.Image:
-    """Map light-background scan or diagram into dark theme via OKLab 3D LUT while keeping alpha."""
+    """Map light-background scan or diagram into dark theme via C 3D LUT while keeping alpha."""
     has_alpha = pil_img.mode in ("RGBA", "LA") or ("transparency" in pil_img.info)
-    rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
-    rgb = rgba[..., :3]
-    alpha = rgba[..., 3]
+    alpha_band: Optional[Image.Image] = None
+    if has_alpha:
+        rgba_pil = pil_img if pil_img.mode == "RGBA" else pil_img.convert("RGBA")
+        cand_alpha = rgba_pil.getchannel("A")
+        if cand_alpha.getextrema()[0] <= 253:
+            alpha_band = cand_alpha
+        rgb_pil = rgba_pil.convert("RGB")
+    else:
+        rgb_pil = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
 
-    if is_scan_like or min(rgb.shape[:2]) >= 700:
-        rgb = _normalize_scan_paper(rgb)
+    w, h = rgb_pil.size
+    if is_scan_like or (min(w, h) >= 700 and w * h <= 16_000_000):
+        rgb_pil = _normalize_scan_paper_rgb(rgb_pil)
 
-    lut = build_raster_lut(theme.name)
-    mapped = apply_lut(rgb, lut)
+    out_rgb = rgb_pil.filter(_build_pil_lut(theme.name))
 
-    if has_alpha and not np.all(alpha > 0.99):
-        out = np.dstack([
-            np.clip(np.round(mapped * 255.0), 0, 255).astype(np.uint8),
-            np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8),
-        ])
-        return Image.fromarray(out, mode="RGBA")
+    if alpha_band is not None:
+        out_rgba = out_rgb.convert("RGBA")
+        out_rgba.putalpha(alpha_band)
+        return out_rgba
 
-    out_rgb = Image.fromarray(np.clip(np.round(mapped * 255.0), 0, 255).astype(np.uint8), mode="RGB")
-    if min(rgb.shape[:2]) >= 900:
+    if min(w, h) >= 900 and w * h <= 12_000_000:
         # Subtle edge clarity for thin scanned Nastaliq dots/harakaat without bright edge overshoot
+        mapped = np.asarray(out_rgb, dtype=np.float32) / 255.0
         sharpened = out_rgb.filter(ImageFilter.UnsharpMask(radius=0.7, percent=25, threshold=4))
         sh_arr = np.asarray(sharpened, dtype=np.float32) / 255.0
         max_allowed = np.maximum(mapped, np.array(theme.primary_ink, dtype=np.float32))
@@ -197,33 +234,46 @@ def adapt_scan_or_diagram_pil(pil_img: Image.Image, theme: Theme, is_scan_like: 
 def adapt_photo_pil(pil_img: Image.Image, max_luma: float = 0.90) -> Image.Image:
     """Preserve natural photo/logo hues while gently compressing blinding white highlights."""
     has_alpha = pil_img.mode in ("RGBA", "LA") or ("transparency" in pil_img.info)
-    rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
-    rgb = rgba[..., :3]
-    alpha = rgba[..., 3]
-    luma = _luma_709(rgb)
+    alpha_band: Optional[Image.Image] = None
+    if has_alpha:
+        rgba_pil = pil_img if pil_img.mode == "RGBA" else pil_img.convert("RGBA")
+        cand_alpha = rgba_pil.getchannel("A")
+        if cand_alpha.getextrema()[0] <= 253:
+            alpha_band = cand_alpha
+        rgb_pil = rgba_pil.convert("RGB")
+    else:
+        rgb_pil = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
 
+    src = np.asarray(rgb_pil, dtype=np.uint8)
+    h, w = src.shape[:2]
+    out = np.empty((h, w, 3), dtype=np.uint8)
     knee = 0.80
-    over = luma > knee
-    if np.any(over):
-        t = (luma[over] - knee) / (1.0 - knee)
-        target_l = knee + (max_luma - knee) * (1.0 - np.power(1.0 - np.clip(t, 0.0, 1.0), 1.6))
-        scale = target_l / np.maximum(luma[over], 1e-5)
-        rgb = rgb.copy()
-        rgb[over] = np.clip(rgb[over] * scale[:, None], 0.0, 1.0)
+    strip_rows = 512
+    for y0 in range(0, h, strip_rows):
+        y1 = min(h, y0 + strip_rows)
+        chunk = src[y0:y1].astype(np.float32) / 255.0
+        luma = _luma_709(chunk)
+        over = luma > knee
+        if np.any(over):
+            t = (luma[over] - knee) / (1.0 - knee)
+            target_l = knee + (max_luma - knee) * (1.0 - np.power(1.0 - np.clip(t, 0.0, 1.0), 1.6))
+            scale = target_l / np.maximum(luma[over], 1e-5)
+            chunk[over] = np.clip(chunk[over] * scale[:, None], 0.0, 1.0)
+            out[y0:y1] = np.clip(np.round(chunk * 255.0), 0, 255).astype(np.uint8)
+        else:
+            out[y0:y1] = src[y0:y1]
 
-    if has_alpha and not np.all(alpha > 0.99):
-        out = np.dstack([
-            np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8),
-            np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8),
-        ])
-        return Image.fromarray(out, mode="RGBA")
-    return Image.fromarray(np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8), mode="RGB")
+    out_rgb = Image.fromarray(out, mode="RGB")
+    if alpha_band is not None:
+        out_rgba = out_rgb.convert("RGBA")
+        out_rgba.putalpha(alpha_band)
+        return out_rgba
+    return out_rgb
 
 
 def has_bright_glare(pil_img: Image.Image) -> bool:
     """Return True if a photo/diagram contains bright highlights likely to glare on dark pages."""
-    rgba = np.asarray(pil_img.convert("RGBA"), dtype=np.float32) / 255.0
-    small = _sample_for_analysis(rgba, 128)
+    small = _resized_rgba_sample(pil_img, 128)
     vis = small[..., 3] > 0.08
     if not np.any(vis):
         return False
