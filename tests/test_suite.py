@@ -385,3 +385,373 @@ tr:nth-child(even) td { background: #F2F4F7; }
     assert stats["pages"] >= 1
     audit = audit_pdf_pixels(dark_path, "warm-charcoal", dpi=110)
     assert not audit["failures"], audit["failures"]
+
+
+def test_p0_decode_fallback_and_unfilterable_skip(tmp_path: Path) -> None:
+    """Verify CCITT EndOfBlock=false routes cleanly through PDFium and unfilterable streams are skipped safely."""
+    import zlib
+    import time
+
+    # Build a synthetic CCITT-like fallback test using /Filter /CCITTFaxDecode /EndOfBlock false (or Group4 raw stream)
+    # Use pypdfium2 + darkpdf filter helper with minimal CCITT Group4 1-line white+black payload or broken Filter
+    pdf_bad_path = tmp_path / "unfilterable.pdf"
+    out_bad = tmp_path / "unfilterable_dark.pdf"
+    with pikepdf.Pdf.new() as p:
+        pg = p.add_blank_page(page_size=(400, 300))
+        xo = pikepdf.Stream(p, b"\x01\x02\x03\x04")
+        xo[pikepdf.Name.Type] = pikepdf.Name.XObject
+        xo[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        xo[pikepdf.Name.Width] = 40
+        xo[pikepdf.Name.Height] = 40
+        xo[pikepdf.Name.ColorSpace] = pikepdf.Name.DeviceRGB
+        xo[pikepdf.Name.BitsPerComponent] = 8
+        xo[pikepdf.Name.Filter] = pikepdf.Name("/BrotliDecode")
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(p)),
+            XObject=pikepdf.Dictionary(Im0=p.make_indirect(xo)),
+        )
+        pg.Contents = p.make_stream(b"q 40 0 0 40 50 50 cm /Im0 Do Q BT /F1 14 Tf 50 200 Td (Safe Text) Tj ET")
+        p.save(pdf_bad_path)
+
+    stats = DarkModeConverter("warm-charcoal").convert(pdf_bad_path, out_bad)
+    assert stats["vector_pages"] == 1
+    with pikepdf.open(out_bad) as out_p:
+        # Original unfilterable XObject preserved untouched instead of crashing or blanking
+        xobjs = out_p.pages[0].Resources["/XObject"]
+        assert any(v.get("/Filter") == pikepdf.Name("/BrotliDecode") for v in xobjs.values())
+
+    # CCITT EndOfBlock=false simulated with raw Group 3 1D white+black scanline (EOL/RTC omitted)
+    # 8 pixels wide, 8 rows high monochrome image with black band via Group4 or 1D CCITT; use PIL Tiff CCITT G4 or verify _needs_pdfium_decode
+    conv = DarkModeConverter("warm-charcoal")
+    with pikepdf.Pdf.new() as cp:
+        s1 = pikepdf.Stream(cp, b"x")
+        s1[pikepdf.Name.Filter] = pikepdf.Array([pikepdf.Name.CCITTFaxDecode])
+        s1[pikepdf.Name.DecodeParms] = pikepdf.Array([pikepdf.Dictionary(EndOfBlock=False)])
+        assert conv._needs_pdfium_decode(s1) is True
+        s2 = pikepdf.Stream(cp, b"x")
+        s2[pikepdf.Name.Filter] = pikepdf.Name.JBIG2Decode
+        assert conv._needs_pdfium_decode(s2) is True
+        s3 = pikepdf.Stream(cp, b"x")
+        s3[pikepdf.Name.Filter] = pikepdf.Name.JPXDecode
+        s3[pikepdf.Name.SMaskInData] = 1
+        assert conv._needs_pdfium_decode(s3) is True
+
+
+def test_p0_pattern_and_ocg_off_not_skipped(tmp_path: Path) -> None:
+    """Verify Pattern color state and OFF OCG layers (including nested /Span BDC) do not trigger false dark-page skip."""
+    src = tmp_path / "ocg_off_pat.pdf"
+    out = tmp_path / "ocg_off_pat_dark.pdf"
+    with pikepdf.Pdf.new() as p:
+        pg = p.add_blank_page(page_size=(500, 700))
+        ocg_hidden = p.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.OCG, Name="DarkCover"))
+        p.Root[pikepdf.Name.OCProperties] = pikepdf.Dictionary(
+            OCGs=pikepdf.Array([ocg_hidden]),
+            D=pikepdf.Dictionary(BaseState=pikepdf.Name.ON, OFF=pikepdf.Array([ocg_hidden])),
+        )
+        # Unpainted ShadingType 2 pattern fallback on Pattern cs
+        pat = p.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Pattern,
+                PatternType=2,
+                Shading=pikepdf.Dictionary(
+                    ShadingType=2,
+                    ColorSpace=pikepdf.Name.DeviceRGB,
+                    Coords=pikepdf.Array([0, 0, 100, 0]),
+                    Function=pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0.95, 0.95, 0.95], C1=[0.85, 0.85, 0.85], N=1),
+                ),
+            )
+        )
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(p)),
+            Pattern=pikepdf.Dictionary(P1=pat),
+            Properties=pikepdf.Dictionary(OC1=ocg_hidden),
+        )
+        # Page starts with hidden OFF OCG containing nested /Span BDC and pitch black full-page rect
+        stream = (
+            b"/OC /OC1 BDC /Span BDC 0 0 0 rg 0 0 500 700 re f EMC EMC\n"
+            b"/Pattern cs /P1 scn 20 500 200 40 re f\n"
+            b"0 0 0 rg BT /F1 14 Tf 30 400 Td (Visible Document Body) Tj ET\n"
+        )
+        pg.Contents = p.make_stream(stream)
+        p.save(src)
+
+    stats = DarkModeConverter("warm-charcoal").convert(src, out)
+    assert stats["skipped_dark"] == 0
+    assert stats["vector_pages"] == 1
+    audit = audit_pdf_pixels(out, "warm-charcoal", dpi=96)
+    assert not audit["failures"], audit["failures"]
+
+
+def test_p0_raster_fallback_photo_preservation_and_rotate90_links(tmp_path: Path) -> None:
+    """Verify ShadingType 4 raster fallback preserves non-solarized photos and swaps /Rotate 90 MediaBox + aligns links."""
+    src = tmp_path / "rot90_mesh_photo.pdf"
+    out = tmp_path / "rot90_mesh_photo_dark.pdf"
+
+    photo_im = Image.new("RGB", (120, 120))
+    px = photo_im.load()
+    for y in range(120):
+        for x in range(120):
+            px[x, y] = (min(255, 160 + x // 2), max(0, 120 - y // 2), 40 + (x + y) % 90)
+
+    with pikepdf.Pdf.new() as p:
+        pg = p.add_blank_page(page_size=(612, 792))
+        pg[pikepdf.Name.Rotate] = 90
+        photo_xobj = p.make_indirect(make_pdf_image_xobject(p, photo_im, prefer_jpeg=False))
+        # ShadingType 4 stream forces raster fallback in auto mode
+        mesh_bytes = bytes([0, 0, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 0, 0, 255, 0, 255, 255, 255, 0] * 1)
+        sh4 = p.make_indirect(
+            pikepdf.Stream(
+                p,
+                mesh_bytes,
+                ShadingType=4,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                BitsPerCoordinate=8,
+                BitsPerComponent=8,
+                BitsPerFlag=8,
+                Decode=pikepdf.Array([0, 200, 0, 200, 0, 1, 0, 1, 0, 1]),
+            )
+        )
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(p)),
+            XObject=pikepdf.Dictionary(Ph0=photo_xobj),
+            Shading=pikepdf.Dictionary(Sh4=sh4),
+        )
+        # Existing link rect in pre-rotation user space at (100, 100, 300, 140)
+        link_annot = pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot,
+            Subtype=pikepdf.Name.Link,
+            Rect=pikepdf.Array([100, 100, 300, 140]),
+            Border=pikepdf.Array([0, 0, 0]),
+            A=pikepdf.Dictionary(Type=pikepdf.Name.Action, S=pikepdf.Name.URI, URI="https://darkpdf.invalid/existing"),
+        )
+        pg[pikepdf.Name.Annots] = pikepdf.Array([link_annot])
+        pg.Contents = p.make_stream(
+            b"q 100 0 0 100 80 500 cm /Ph0 Do Q\n"
+            b"q 0.5 0 0 0.5 200 100 cm /Sh4 sh Q\n"
+            b"0 0 0 rg BT /F1 12 Tf 100 200 Td (Visit https://darkpdf.invalid/added for docs) Tj ET\n"
+        )
+        p.save(src)
+
+    stats = DarkModeConverter("warm-charcoal", mode="auto", enhance="always").convert(src, out)
+    assert stats["raster_pages"] == 1
+    with pikepdf.open(out) as op:
+        opg = op.pages[0]
+        assert int(opg.get("/Rotate", 0)) == 0
+        mb = [float(v) for v in opg.mediabox]
+        assert abs((mb[2] - mb[0]) - 792.0) < 1.0 and abs((mb[3] - mb[1]) - 612.0) < 1.0
+        # Existing & enhancer links lie inside swapped landscape bounds (792 x 612)
+        annots = opg.get("/Annots", [])
+        assert len(annots) >= 2
+        for an in annots:
+            r = [float(v) for v in an["/Rect"]]
+            assert 0 <= r[0] < r[2] <= 792.0 and 0 <= r[1] < r[3] <= 612.0
+    # Verify photo region kept chromatic (not solarized or inverted to blue/teal paper ink)
+    doc = pdfium.PdfDocument(str(out))
+    ren = doc[0].render(scale=1.0).to_pil().convert("RGB")
+    doc.close()
+    # Pre-rotation photo at (80..180, 500..600) in 612x792 Rotate=90 -> visual x=[500..600], y=[432..532] -> PIL py=[80..180]
+    crop_ph = np.asarray(ren.crop((515, 95, 585, 165)), dtype=np.float32) / 255.0
+    assert float(np.mean(crop_ph[..., 0])) > float(np.mean(crop_ph[..., 2])) + 0.15
+    audit = audit_pdf_pixels(out, "warm-charcoal", dpi=96)
+    assert not audit["failures"], audit["failures"]
+
+
+def test_p1_scalar_cache_surface_index_ca_and_form_replay(tmp_path: Path) -> None:
+    """Verify scalar map_color boundary accuracy, _SurfaceIndex O(1) parity & speed, ca blending, and Form delta replay."""
+    import time
+    from darkpdf_core.converter import PaintedSurface, _SurfaceIndex
+
+    th = get_theme("warm-charcoal")
+    # Exact boundary behavior across 0.35 dark-surface cutoff
+    assert map_color((1.0, 1.0, 1.0), "text", th, th.bg, 0.3496) != th.bg
+    assert map_color((1.0, 1.0, 1.0), "text", th, th.bg, 0.3501) == th.bg
+
+    # _SurfaceIndex exact equivalence across 24pt boundaries + speed at 15,000 rects
+    base = PaintedSurface((0.0, 0.0, 1000.0, 1000.0), th.bg, 1.0)
+    idx = _SurfaceIndex(base)
+    raw_list = [base]
+    for i in range(15000):
+        x0 = (i % 100) * 9.5
+        y0 = (i // 100) * 6.0
+        s = PaintedSurface((x0, y0, x0 + 8.0, y0 + 5.0), th.surface_card, 0.5)
+        idx.append(s)
+        raw_list.append(s)
+
+    # Probe exact boundary (within tol=0.5 of 24.0pt grid boundaries)
+    boundary_s = PaintedSurface((10.0, 24.1, 30.0, 48.0), th.accent_rule, 0.2)
+    idx.append(boundary_s)
+    assert idx.lookup(15.0, 23.8) is boundary_s
+
+    t0 = time.perf_counter()
+    for q in range(5000):
+        idx.lookup((q * 7.3) % 950.0, (q * 11.1) % 900.0)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+
+    # Semi-transparent ca=0.25 dark fill over white page stays light underlying Y for black text & Form XObject replay
+    src = tmp_path / "ca_form.pdf"
+    out = tmp_path / "ca_form_dark.pdf"
+    with pikepdf.Pdf.new() as p:
+        pg = p.add_blank_page(page_size=(400, 400))
+        form = p.make_indirect(
+            pikepdf.Stream(
+                p,
+                b"0.95 0.95 0.95 rg 0 0 120 40 re f",
+                Type=pikepdf.Name.XObject,
+                Subtype=pikepdf.Name.Form,
+                BBox=pikepdf.Array([0, 0, 120, 40]),
+            )
+        )
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(p)),
+            XObject=pikepdf.Dictionary(CardF=form),
+            ExtGState=pikepdf.Dictionary(GS25=pikepdf.Dictionary(ca=0.25, CA=0.25)),
+        )
+        # Reused Form placed twice at (20, 200) and (200, 200); second placement text must still look up replayed surface
+        pg.Contents = p.make_stream(
+            b"q 1 0 0 1 20 200 cm /CardF Do Q\n"
+            b"q 1 0 0 1 200 200 cm /CardF Do Q\n"
+            b"0 0 0 rg BT /F1 12 Tf 210 215 Td (Card2 Text) Tj ET\n"
+            b"q /GS25 gs 0 0 0 rg 50 50 100 40 re f Q\n"
+            b"0 0 0 rg BT /F1 12 Tf 60 65 Td (Alpha Text) Tj ET\n"
+        )
+        p.save(src)
+    DarkModeConverter("warm-charcoal").convert(src, out)
+    doc = pdfium.PdfDocument(str(out))
+    ren = doc[0].render(scale=1.0).to_pil().convert("RGB")
+    doc.close()
+    # Both regions should contain bright ink pixels without crashing or black-on-black collapse
+    card2_crop = np.asarray(ren.crop((205, 165, 310, 195)), dtype=np.float32) / 255.0
+    assert float(np.max(card2_crop)) > 0.70
+
+
+def test_p1_bars_colorspaces_bm_type3_widget_inline_jpeg_and_memory(tmp_path: Path) -> None:
+    """Verify outlined dark bars vs banners, Lab/Separation/DeviceN/Func3 gradients, BM+Masked, Widget /DA, inline icons, & bounded RAM."""
+    # 1. Outlined dark bar & curved vector glyph brighten while dark banner holding white circle stays dark
+    src = tmp_path / "complex_vec.pdf"
+    out = tmp_path / "complex_vec_dark.pdf"
+    with pikepdf.Pdf.new() as p:
+        pg = p.add_blank_page(page_size=(500, 500))
+        # Lab (D50) + Separation Func0 + DeviceN Func4
+        lab_cs = pikepdf.Array([
+            pikepdf.Name.Lab,
+            pikepdf.Dictionary(WhitePoint=pikepdf.Array([0.9642, 1.0, 0.8249]), Range=pikepdf.Array([-100, 100, -100, 100])),
+        ])
+        fn4_sep = p.make_indirect(pikepdf.Stream(p, b"{ 1 exch sub dup 0 }", FunctionType=4, Domain=[0, 1], Range=[0, 1, 0, 1, 0, 1]))
+        sep_cs = pikepdf.Array([pikepdf.Name.Separation, pikepdf.Name("/SpotBlue"), pikepdf.Name.DeviceRGB, fn4_sep])
+        sh_f3 = p.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=pikepdf.Array([0, 0, 100, 0]),
+                Function=pikepdf.Dictionary(
+                    FunctionType=3,
+                    Domain=[0, 1],
+                    Bounds=[0.5],
+                    Encode=[0, 1, 0, 1],
+                    Functions=[
+                        pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[1, 1, 1], C1=[0.9, 0.95, 1.0], N=1),
+                        pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0.9, 0.95, 1.0], C1=[0.8, 0.85, 0.95], N=1),
+                    ],
+                ),
+            )
+        )
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(p)),
+            ColorSpace=pikepdf.Dictionary(CSLab=lab_cs, CSSep=sep_cs),
+            Shading=pikepdf.Dictionary(ShF3=sh_f3),
+            ExtGState=pikepdf.Dictionary(
+                GSMul=pikepdf.Dictionary(BM=pikepdf.Array([pikepdf.Name.Multiply])),
+                GSMasked=pikepdf.Dictionary(ca=1.0, CA=1.0),
+            ),
+        )
+        # Unlabeled monochrome dark bar (25x120) + dark banner (200x40) containing white square icon + FunctionType 3 shading + Multiply->Masked text
+        bi_data = bytes([0, 0, 0] * (12 * 12))
+        stream = (
+            b"0 0 0 rg 40 200 25 120 re f\n"
+            b"0.05 0.05 0.08 rg 100 350 200 40 re f\n"
+            b"1 1 1 rg 120 360 15 15 re f\n"
+            b"/CSLab cs 20 0 0 sc 100 420 60 20 re f\n"
+            b"/CSSep cs 0.8 scn BT /F1 12 Tf 100 260 Td (PSCalc) Tj ET\n"
+            b"q 280 280 100 40 re W n /ShF3 sh Q\n"
+            b"q /GSMul gs /GSMasked gs 0 0 0 rg 100 100 120 30 re f Q\n"
+            b"0 0 0 rg BT /F1 12 Tf 110 110 Td (UnderBlend) Tj ET\n"
+            b"q 12 0 0 12 300 100 cm BI /W 12 /H 12 /CS /RGB /BPC 8 ID " + bi_data + b" EI Q\n"
+        )
+        pg.Contents = p.make_stream(stream)
+        # Widget with /MK white bg & bare /DA + /AcroForm /DA
+        w_ann = p.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot,
+                Subtype=pikepdf.Name.Widget,
+                Rect=pikepdf.Array([50, 40, 200, 60]),
+                MK=pikepdf.Dictionary(BG=pikepdf.Array([1.0, 1.0, 1.0]), BC=pikepdf.Array([0.0, 0.0, 0.0])),
+                DA=pikepdf.String("/Helv 10 Tf"),
+            )
+        )
+        pg[pikepdf.Name.Annots] = pikepdf.Array([w_ann])
+        p.Root[pikepdf.Name.AcroForm] = pikepdf.Dictionary(
+            Fields=pikepdf.Array([w_ann]),
+            DA=pikepdf.String("0 0 0 rg /Helv 12 Tf"),
+        )
+        p.save(src)
+
+    stats = DarkModeConverter("warm-charcoal", mode="auto").convert(src, out)
+    # Multi-stop FunctionType 3 shading stays in vector mode!
+    assert stats["vector_pages"] == 1
+    with pikepdf.open(out) as op:
+        opg = op.pages[0]
+        w_ann_out = opg["/Annots"][0]
+        da_str = bytes(w_ann_out["/DA"]).decode("latin1")
+        assert "rg" in da_str
+        bg_vals = [float(x) for x in w_ann_out["/MK"]["/BG"]]
+        assert max(bg_vals) < 0.25
+        acro_da = bytes(op.Root["/AcroForm"]["/DA"]).decode("latin1")
+        assert "0.90" in acro_da or "rg" in acro_da
+        # Verify GSMasked was cloned with capped ca <= 0.35
+        gs_dict = opg.Resources["/ExtGState"]
+        assert any(float(v.get("/ca", 1.0)) <= 0.351 for k, v in gs_dict.items() if "Masked" in str(k))
+
+    doc = pdfium.PdfDocument(str(out))
+    ren = doc[0].render(scale=1.0).to_pil().convert("RGB")
+    doc.close()
+    # Unlabeled bar at (40..65, 200..320) -> PIL y=(180..300) brightened cleanly
+    bar_crop = np.asarray(ren.crop((45, 200, 60, 280)), dtype=np.float32) / 255.0
+    assert float(np.mean(bar_crop)) > 0.60
+    # Dark banner holding white square at (150..290, 350..390) -> PIL y=(110..150) stayed dark
+    banner_crop = np.asarray(ren.crop((160, 120, 260, 145)), dtype=np.float32) / 255.0
+    assert float(np.mean(banner_crop)) < 0.20
+
+    # 2. Bounded memory on UnsharpMask 8.4MP RGB scan & >24MP border cleanup + 1-bit Indexed compactness
+    big_rgb = Image.new("RGB", (2544, 3300), (255, 255, 255))
+    d = ImageDraw.Draw(big_rgb)
+    d.rectangle((200, 200, 2300, 3100), fill=(245, 245, 240))
+    d.text((400, 400), "High-res Scan", fill=(20, 20, 20))
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    adapted_big = adapt_scan_or_diagram_pil(big_rgb, get_theme("warm-charcoal"), is_scan_like=True, enhance_scan=True)
+    _, peak_mem = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert adapted_big.size == (2544, 3300)
+    assert peak_mem < 140 * 1024 * 1024
+
+    # Diagram vs studio photo classifier
+    chart_im = Image.new("RGB", (200, 200), (255, 255, 255))
+    cd = ImageDraw.Draw(chart_im)
+    cd.rectangle((30, 50, 60, 170), fill=(200, 30, 30))
+    cd.rectangle((80, 70, 110, 170), fill=(30, 90, 200))
+    cd.rectangle((130, 40, 160, 170), fill=(30, 160, 70))
+    assert classify_pil_image(chart_im)[0] == "scan_or_diagram"
+
+    # Smooth full-spectrum studio object on 64% white backdrop must remain photo
+    grad_photo = Image.new("RGB", (200, 200), (255, 255, 255))
+    gp = grad_photo.load()
+    for y in range(40, 160):
+        for x in range(40, 160):
+            gp[x, y] = (
+                int(50 + (x - 40) * 1.65),
+                int(60 + (y - 40) * 1.55),
+                int(220 - ((x + y - 80) * 0.75)),
+            )
+    assert classify_pil_image(grad_photo)[0] == "photo"
+

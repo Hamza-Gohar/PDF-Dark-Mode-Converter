@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from lxml import etree
-from PIL import Image
+from PIL import Image, ImageColor
 
 from .colors import (
     RGB,
@@ -70,8 +70,40 @@ V_NS = "urn:schemas-microsoft-com:vml"
 O_NS = "urn:schemas-microsoft-com:office:office"
 MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 ASVG_NS = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+DGM_NS = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+DSP_NS = "http://schemas.microsoft.com/office/drawing/2008/diagram"
 RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+SEQ_DML_RPR = (
+    "ln",
+    "noFill",
+    "solidFill",
+    "gradFill",
+    "blipFill",
+    "pattFill",
+    "grpFill",
+    "effectLst",
+    "effectDag",
+    "highlight",
+    "uLnTx",
+    "uLn",
+    "uFillTx",
+    "uFill",
+    "latin",
+    "ea",
+    "cs",
+    "sym",
+    "hlinkClick",
+    "hlinkMouseOver",
+    "rtl",
+    "extLst",
+)
+OMML_PR_TAGS = frozenset({
+    "ctrlPr", "fPr", "radPr", "dPr", "sSupPr", "sSubPr", "sSubSupPr", "sPrePr",
+    "limLowPr", "limUppPr", "naryPr", "mPr", "eqArrPr", "funcPr", "barPr",
+    "accPr", "boxPr", "borderBoxPr", "groupChrPr", "phantPr", "limPr", "numPr",
+})
 
 # ECMA-376 Schema Sequences for safe element insertion
 SEQ_DOCUMENT = ("background", "body")
@@ -765,9 +797,12 @@ class ThemePalette:
         key = self.scheme_map.get(name, name)
         if key in self.clr_scheme:
             return self.clr_scheme[key]
+        key2 = self.scheme_map.get(key, key)
+        if key2 in self.clr_scheme:
+            return self.clr_scheme[key2]
         if name in self.clr_scheme:
             return self.clr_scheme[name]
-        hx = DEFAULT_SCHEME.get(key) or DEFAULT_SCHEME.get(name) or "000000"
+        hx = DEFAULT_SCHEME.get(key2) or DEFAULT_SCHEME.get(key) or DEFAULT_SCHEME.get(name) or "000000"
         return hex_to_rgb(hx)
 
 
@@ -848,14 +883,12 @@ class DocxDarkModeConverter:
                 stats["parts_updated"] += 1
 
             # Ensure settings.xml exists and enables displayBackgroundShape
-            settings_existed = settings_root is not None
             if settings_root is None:
                 settings_root = etree.Element(f"{{{w_ns}}}settings", nsmap={"w": w_ns, "r": r_ns})
             self._enable_display_bg(settings_root, w_ns)
             entries["word/settings.xml"] = self._serialize_xml(settings_root)
             stats["parts_updated"] += 1
-            if not settings_existed:
-                self._register_settings_part(entries, w_ns, r_ns)
+            self._register_settings_part(entries, w_ns, r_ns)
 
             # Set page background on word/document.xml
             self._set_document_background(doc_root, w_ns)
@@ -889,6 +922,18 @@ class DocxDarkModeConverter:
                     c_root = etree.fromstring(entries[part_name], XML_PARSER)
                     self._process_chart_tree(c_root, palette)
                     entries[part_name] = self._serialize_xml(c_root)
+                elif kind == "chart_ex":
+                    cx_root = etree.fromstring(entries[part_name], XML_PARSER)
+                    self._process_chart_ex_tree(cx_root, palette)
+                    entries[part_name] = self._serialize_xml(cx_root)
+                elif kind == "chart_style":
+                    cs_root = etree.fromstring(entries[part_name], XML_PARSER)
+                    self._process_chart_style_tree(cs_root, palette)
+                    entries[part_name] = self._serialize_xml(cs_root)
+                elif kind == "diagram":
+                    d_root = etree.fromstring(entries[part_name], XML_PARSER)
+                    self._process_diagram_tree(d_root, page_surf, palette, style_info, w_ns, is_wm_part=False)
+                    entries[part_name] = self._serialize_xml(d_root)
                 else:
                     p_root = etree.fromstring(entries[part_name], XML_PARSER)
                     is_hf = part_name.startswith(("word/header", "word/footer"))
@@ -925,6 +970,12 @@ class DocxDarkModeConverter:
             return None
         if re.match(r"word/charts/chart\d+\.xml$", part_name):
             return "chart"
+        if re.match(r"word/charts/chartEx\d+\.xml$", part_name):
+            return "chart_ex"
+        if re.match(r"word/charts/(?:colors|style)\d+\.xml$", part_name):
+            return "chart_style"
+        if re.match(r"word/diagrams/(?:colors|data|drawing)\d*\.xml$", part_name):
+            return "diagram"
         if any(
             part_name.startswith(p)
             for p in ("word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments", "word/numbering")
@@ -1088,17 +1139,21 @@ class DocxDarkModeConverter:
     def _register_settings_part(self, entries: Dict[str, bytes], w_ns: str, r_ns: str) -> None:
         if "word/_rels/document.xml.rels" in entries:
             rels_root = etree.fromstring(entries["word/_rels/document.xml.rels"], XML_PARSER)
-            rel_type = f"{r_ns}/settings"
-            if not any(r.get("Type") == rel_type for r in rels_root):
-                existing_ids = {r.get("Id", "") for r in rels_root}
-                idx = 1
-                while f"rId{idx}" in existing_ids:
-                    idx += 1
-                rel = etree.SubElement(rels_root, f"{{{RELS_NS}}}Relationship")
-                rel.set("Id", f"rId{idx}")
-                rel.set("Type", rel_type)
-                rel.set("Target", "settings.xml")
-                entries["word/_rels/document.xml.rels"] = self._serialize_xml(rels_root)
+        else:
+            rels_root = etree.Element(f"{{{RELS_NS}}}Relationships", nsmap={None: RELS_NS})
+        rel_type = f"{r_ns}/settings"
+        if not any(r.get("Type") == rel_type for r in rels_root):
+            existing_ids = {r.get("Id", "") for r in rels_root}
+            idx = 1
+            while f"rId{idx}" in existing_ids:
+                idx += 1
+            rel = etree.SubElement(rels_root, f"{{{RELS_NS}}}Relationship")
+            rel.set("Id", f"rId{idx}")
+            rel.set("Type", rel_type)
+            rel.set("Target", "settings.xml")
+            entries["word/_rels/document.xml.rels"] = self._serialize_xml(rels_root)
+        elif "word/_rels/document.xml.rels" not in entries:
+            entries["word/_rels/document.xml.rels"] = self._serialize_xml(rels_root)
         if "[Content_Types].xml" in entries:
             ct_root = etree.fromstring(entries["[Content_Types].xml"], XML_PARSER)
             if not any(el.get("PartName") == "/word/settings.xml" for el in ct_root):
@@ -1215,6 +1270,7 @@ class DocxDarkModeConverter:
         w_ns: str,
         inherited_fg: Optional[RGB] = None,
         force_min_cr: float = 5.5,
+        explicit_inherited: bool = False,
     ) -> Tuple[Surface, Optional[RGB]]:
         """Process highlight/shd FIRST, then text color/underline inside <w:rPr> in valid schema order."""
         local_surf = enc_surf
@@ -1267,7 +1323,7 @@ class DocxDarkModeConverter:
 
         # Resolve text color
         clr_el = _child(rpr, "color")
-        req_cr = 7.0 if had_highlight else force_min_cr
+        req_cr = 7.0 if (had_highlight or not explicit_inherited) else force_min_cr
         new_fg: Optional[RGB] = None
         if clr_el is not None:
             orig_fg = self._resolve_wml_color(clr_el, palette, w_ns, val_attr="val", auto_rgb=(0.0, 0.0, 0.0))
@@ -1488,6 +1544,21 @@ class DocxDarkModeConverter:
                 surf = tbl_conds[key]
         return surf
 
+    @staticmethod
+    def _has_dml_fill_child(container: etree._Element) -> bool:
+        return any(
+            _lname(c.tag) in ("noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill")
+            for c in container
+        )
+
+    @staticmethod
+    def _inject_sppr_solid_fill(sppr: etree._Element, a_ns: str, rgb: RGB) -> None:
+        sf = etree.Element(f"{{{a_ns}}}solidFill")
+        clr = etree.SubElement(sf, f"{{{a_ns}}}srgbClr")
+        clr.set("val", _to_ooxml_hex(rgb))
+        seq_sppr = ("xfrm", "custGeom", "prstGeom", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill", "ln", "effectLst", "effectDag", "scene3d", "sp3d", "extLst")
+        _insert_schema_ordered(sppr, sf, seq_sppr)
+
     def _process_dml_fill(
         self, parent: etree._Element, enc_surf: Surface, palette: ThemePalette, role: str = "surface"
     ) -> Optional[Surface]:
@@ -1522,13 +1593,34 @@ class DocxDarkModeConverter:
                     )
                     avg_y = sum(orig_ys) / len(orig_ys)
                     return Surface(mapped_rgb=avg_m, orig_Y=avg_y)
+
+        patt = _child(parent, "pattFill")
+        if patt is not None:
+            bg_clr = _child(patt, "bgClr")
+            fg_clr = _child(patt, "fgClr")
+            res_surf: Optional[Surface] = None
+            if bg_clr is not None:
+                orig_bg = self._eval_dml_container_color(bg_clr, palette)
+                if orig_bg is not None:
+                    bg_y = wcag_luminance(orig_bg)
+                    mapped_bg = map_color(orig_bg, "surface", self.theme, enc_surf.mapped_rgb, enc_surf.orig_Y)
+                    self._replace_dml_color(bg_clr, mapped_bg)
+                    res_surf = Surface(mapped_rgb=mapped_bg, orig_Y=bg_y)
+            if fg_clr is not None:
+                orig_fg = self._eval_dml_container_color(fg_clr, palette)
+                if orig_fg is not None:
+                    tgt = res_surf or enc_surf
+                    fg_role = "border" if role == "surface" else role
+                    mapped_fg = map_color(orig_fg, fg_role, self.theme, tgt.mapped_rgb, tgt.orig_Y)
+                    self._replace_dml_color(fg_clr, mapped_fg)
+            return res_surf
         return None
 
     def _replace_dml_color(self, container: etree._Element, mapped_rgb: RGB) -> None:
         """Replace schemeClr/sysClr/prstClr/srgbClr with clean srgbClr preserving <a:alpha*>."""
-        a_ns = _ns_of(container)
         for ch in list(container):
             if _lname(ch.tag) in ("srgbClr", "schemeClr", "sysClr", "prstClr"):
+                a_ns = _ns_of(ch)
                 alphas = [c for c in ch if _lname(c.tag) in ("alpha", "alphaMod", "alphaOff")]
                 new_el = etree.Element(f"{{{a_ns}}}srgbClr")
                 new_el.set("val", _to_ooxml_hex(mapped_rgb))
@@ -1537,7 +1629,6 @@ class DocxDarkModeConverter:
                 idx = list(container).index(ch)
                 container.remove(ch)
                 container.insert(idx, new_el)
-                break
 
     def _process_dml_shape(
         self,
@@ -1547,6 +1638,7 @@ class DocxDarkModeConverter:
         style_info: StyleInfo,
         w_ns: str,
         is_wm_part: bool,
+        fill_missing_text: bool = False,
     ) -> None:
         sp_pr = _child(shape_el, "spPr")
         sp_style = _child(shape_el, "style")
@@ -1604,16 +1696,40 @@ class DocxDarkModeConverter:
                     self._process_wml_tree(ch, shape_surf, palette, style_info, w_ns, is_wm_part)
         tx_body = _child(shape_el, "txBody")
         if tx_body is not None:
-            self._process_dml_text_body(tx_body, shape_surf, palette)
+            self._process_dml_text_body(tx_body, shape_surf, palette, fill_missing=fill_missing_text)
 
-    def _process_dml_text_body(self, tx_body: etree._Element, surf: Surface, palette: ThemePalette) -> None:
-        for el in tx_body.iter():
-            if _lname(el.tag) in ("rPr", "defRPr", "endParaRPr"):
+    def _process_dml_text_body(
+        self, tx_body: etree._Element, surf: Surface, palette: ThemePalette, fill_missing: bool = False
+    ) -> None:
+        a_ns = _ns_of(tx_body)
+        if _lname(tx_body.tag) != "p" and len(tx_body) > 0:
+            for ch in tx_body:
+                c_ns = _ns_of(ch)
+                if c_ns in (A_TRANS, A_STRICT):
+                    a_ns = c_ns
+                    break
+        default_ink = ensure_contrast(self.theme.primary_ink, surf.mapped_rgb, 6.0, self.theme.primary_ink)
+        for el in list(tx_body.iter()):
+            ln = _lname(el.tag)
+            if ln in ("rPr", "defRPr", "endParaRPr"):
                 sf = _child(el, "solidFill")
                 if sf is not None:
                     orig = self._eval_dml_container_color(sf, palette)
                     if orig is not None:
                         self._replace_dml_color(sf, map_color(orig, "text", self.theme, surf.mapped_rgb, surf.orig_Y))
+                elif fill_missing and not self._has_dml_fill_child(el):
+                    el_ns = _ns_of(el) if _ns_of(el) in (A_TRANS, A_STRICT) else a_ns
+                    new_sf = etree.Element(f"{{{el_ns}}}solidFill")
+                    clr = etree.SubElement(new_sf, f"{{{el_ns}}}srgbClr")
+                    clr.set("val", _to_ooxml_hex(default_ink))
+                    _insert_schema_ordered(el, new_sf, SEQ_DML_RPR)
+            elif fill_missing and ln == "r" and _child(el, "rPr") is None:
+                r_ns_cur = _ns_of(el) if _ns_of(el) in (A_TRANS, A_STRICT) else a_ns
+                new_rpr = etree.Element(f"{{{r_ns_cur}}}rPr")
+                new_sf = etree.SubElement(new_rpr, f"{{{r_ns_cur}}}solidFill")
+                clr = etree.SubElement(new_sf, f"{{{r_ns_cur}}}srgbClr")
+                clr.set("val", _to_ooxml_hex(default_ink))
+                el.insert(0, new_rpr)
 
     def _process_vml_element(
         self,
@@ -1677,6 +1793,42 @@ class DocxDarkModeConverter:
                 if _lname(ch.tag) == "txbxContent":
                     self._process_wml_tree(ch, shape_surf, palette, style_info, w_ns, is_wm_part)
 
+    def _adapt_data_series_sppr(
+        self, sp_pr: etree._Element, bg_surf: Surface, palette: ThemePalette
+    ) -> None:
+        """Adapt chart series/point fill & stroke preserving dark/saturated hues while maintaining >= 3.0:1 vs bg."""
+        def _map_data_rgb(orig: RGB) -> RGB:
+            if wcag_luminance(orig) >= 0.85:
+                return map_color(orig, "surface", self.theme, bg_surf.mapped_rgb, bg_surf.orig_Y)
+            return ensure_contrast(orig, bg_surf.mapped_rgb, 3.0, self.theme.primary_ink, max_L=0.84)
+
+        if _child(sp_pr, "noFill") is None:
+            solid = _child(sp_pr, "solidFill")
+            if solid is not None:
+                orig = self._eval_dml_container_color(solid, palette)
+                if orig is not None:
+                    self._replace_dml_color(solid, _map_data_rgb(orig))
+            grad = _child(sp_pr, "gradFill")
+            if grad is not None:
+                gs_lst = _child(grad, "gsLst")
+                if gs_lst is not None:
+                    for gs in gs_lst:
+                        orig = self._eval_dml_container_color(gs, palette)
+                        if orig is not None:
+                            self._replace_dml_color(gs, _map_data_rgb(orig))
+            patt = _child(sp_pr, "pattFill")
+            if patt is not None:
+                for cn in ("bgClr", "fgClr"):
+                    cel = _child(patt, cn)
+                    if cel is not None:
+                        orig = self._eval_dml_container_color(cel, palette)
+                        if orig is not None:
+                            self._replace_dml_color(cel, _map_data_rgb(orig))
+
+        ln_el = _child(sp_pr, "ln")
+        if ln_el is not None and _child(ln_el, "noFill") is None:
+            self._process_dml_fill(ln_el, bg_surf, palette, role="text")
+
     def _process_chart_tree(self, chart_root: etree._Element, palette: ThemePalette) -> None:
         c_ns = _ns_of(chart_root)
         a_ns = A_STRICT if c_ns == C_STRICT else A_TRANS
@@ -1686,14 +1838,18 @@ class DocxDarkModeConverter:
         cs_sppr = _child(chart_root, "spPr")
         if cs_sppr is None:
             cs_sppr = etree.Element(f"{{{c_ns}}}spPr")
-            sf = etree.SubElement(cs_sppr, f"{{{a_ns}}}solidFill")
-            clr = etree.SubElement(sf, f"{{{a_ns}}}srgbClr")
-            clr.set("val", _to_ooxml_hex(self.theme.bg))
+            self._inject_sppr_solid_fill(cs_sppr, a_ns, self.theme.bg)
             _insert_schema_ordered(chart_root, cs_sppr, SEQ_CHART_SPACE)
         else:
-            res = self._process_dml_fill(cs_sppr, chart_surf, palette, role="surface")
-            if res is not None:
-                chart_surf = res
+            if not self._has_dml_fill_child(cs_sppr):
+                self._inject_sppr_solid_fill(cs_sppr, a_ns, self.theme.bg)
+            else:
+                res = self._process_dml_fill(cs_sppr, chart_surf, palette, role="surface")
+                if res is not None:
+                    chart_surf = res
+            ln_cs = _child(cs_sppr, "ln")
+            if ln_cs is not None and _child(ln_cs, "noFill") is None:
+                self._process_dml_fill(ln_cs, chart_surf, palette, role="border")
 
         # Ensure chartSpace txPr sets default readable chart ink
         txpr = _child(chart_root, "txPr")
@@ -1709,31 +1865,247 @@ class DocxDarkModeConverter:
             clr.set("val", _to_ooxml_hex(self.theme.primary_ink))
             _insert_schema_ordered(chart_root, txpr, SEQ_CHART_SPACE)
 
-        # Walk chart elements
-        for el in chart_root.iter():
-            ln = _lname(el.tag)
-            if ln == "plotArea":
-                pa_sp = _child(el, "spPr")
-                if pa_sp is None:
-                    pa_sp = etree.Element(f"{{{c_ns}}}spPr")
-                    sf = etree.SubElement(pa_sp, f"{{{a_ns}}}solidFill")
-                    clr = etree.SubElement(sf, f"{{{a_ns}}}srgbClr")
-                    clr.set("val", _to_ooxml_hex(self.theme.surface_card))
-                    _insert_schema_ordered(el, pa_sp, SEQ_PLOT_AREA)
+        # Resolve plotArea first so series/gridlines validate contrast against accurate plot_surf
+        plot_surf = chart_surf
+        chart_el = _child(chart_root, "chart")
+        plot_el = _child(chart_el, "plotArea") if chart_el is not None else None
+        if plot_el is not None:
+            pa_sp = _child(plot_el, "spPr")
+            if pa_sp is None:
+                pa_sp = etree.Element(f"{{{c_ns}}}spPr")
+                self._inject_sppr_solid_fill(pa_sp, a_ns, self.theme.surface_card)
+                _insert_schema_ordered(plot_el, pa_sp, SEQ_PLOT_AREA)
+                plot_surf = Surface(mapped_rgb=self.theme.surface_card, orig_Y=1.0)
+            else:
+                if not self._has_dml_fill_child(pa_sp):
+                    self._inject_sppr_solid_fill(pa_sp, a_ns, self.theme.surface_card)
+                    plot_surf = Surface(mapped_rgb=self.theme.surface_card, orig_Y=1.0)
                 else:
-                    self._process_dml_fill(pa_sp, chart_surf, palette, role="surface")
-            elif ln in ("majorGridlines", "minorGridlines", "catAx", "valAx", "serAx", "dateAx"):
+                    pa_res = self._process_dml_fill(pa_sp, chart_surf, palette, role="surface")
+                    if pa_res is not None:
+                        plot_surf = pa_res
+                ln_pa = _child(pa_sp, "ln")
+                if ln_pa is not None and _child(ln_pa, "noFill") is None:
+                    self._process_dml_fill(ln_pa, chart_surf, palette, role="border")
+
+        # Walk chart elements
+        plot_anc_set = set(plot_el.iter()) if plot_el is not None else set()
+        for el in list(chart_root.iter()):
+            ln = _lname(el.tag)
+            local_surf = plot_surf if el in plot_anc_set else chart_surf
+            if ln in ("majorGridlines", "minorGridlines", "catAx", "valAx", "serAx", "dateAx"):
                 sp = _child(el, "spPr")
                 if sp is not None:
                     l_el = _child(sp, "ln")
-                    if l_el is not None:
-                        self._process_dml_fill(l_el, chart_surf, palette, role="border")
-            elif ln in ("rPr", "defRPr", "endParaRPr"):
-                sf = _child(el, "solidFill")
-                if sf is not None:
-                    orig = self._eval_dml_container_color(sf, palette)
-                    if orig is not None:
-                        self._replace_dml_color(sf, map_color(orig, "text", self.theme, chart_surf.mapped_rgb, chart_surf.orig_Y))
+                    if l_el is not None and _child(l_el, "noFill") is None:
+                        self._process_dml_fill(l_el, local_surf, palette, role="border")
+            elif ln in ("ser", "dPt", "marker", "trendline", "errBars"):
+                sp = _child(el, "spPr")
+                if sp is not None:
+                    self._adapt_data_series_sppr(sp, plot_surf, palette)
+            elif ln in ("txPr", "rich"):
+                self._process_dml_text_body(el, local_surf, palette, fill_missing=True)
+
+    def _process_chart_ex_tree(self, cx_root: etree._Element, palette: ThemePalette) -> None:
+        """Adapt modern 2014 chartEx (treemap/sunburst/waterfall/histogram) backgrounds, series, and labels."""
+        cx_ns = _ns_of(cx_root)
+        a_ns = A_TRANS
+        chart_surf = Surface(mapped_rgb=self.theme.bg, orig_Y=1.0)
+        cs_sppr = _child(cx_root, "spPr")
+        if cs_sppr is None:
+            cs_sppr = etree.Element(f"{{{cx_ns}}}spPr")
+            self._inject_sppr_solid_fill(cs_sppr, a_ns, self.theme.bg)
+            cx_root.append(cs_sppr)
+        elif not self._has_dml_fill_child(cs_sppr):
+            self._inject_sppr_solid_fill(cs_sppr, a_ns, self.theme.bg)
+        else:
+            res = self._process_dml_fill(cs_sppr, chart_surf, palette, role="surface")
+            if res is not None:
+                chart_surf = res
+
+        plot_surf = chart_surf
+        for el in list(cx_root.iter()):
+            ln = _lname(el.tag)
+            if ln == "plotArea":
+                pa_sp = _child(el, "spPr")
+                if pa_sp is not None:
+                    if not self._has_dml_fill_child(pa_sp):
+                        self._inject_sppr_solid_fill(pa_sp, a_ns, self.theme.surface_card)
+                        plot_surf = Surface(mapped_rgb=self.theme.surface_card, orig_Y=1.0)
+                    else:
+                        res = self._process_dml_fill(pa_sp, chart_surf, palette, role="surface")
+                        if res is not None:
+                            plot_surf = res
+            elif ln in ("series", "dataPoint", "dataLabels", "legend", "title"):
+                sp = _child(el, "spPr")
+                if sp is not None:
+                    self._adapt_data_series_sppr(sp, plot_surf, palette)
+            elif ln == "txPr":
+                self._process_dml_text_body(el, plot_surf, palette, fill_missing=True)
+
+    def _process_chart_style_tree(self, cs_root: etree._Element, palette: ThemePalette) -> None:
+        """Adapt chart colors*.xml / style*.xml accent & style color definitions cleanly."""
+        bg_surf = Surface(mapped_rgb=self.theme.surface_card, orig_Y=1.0)
+        parent_map = {ch: par for par in cs_root.iter() for ch in par}
+        for el in list(cs_root.iter()):
+            ln = _lname(el.tag)
+            if any(_lname(ch.tag) in ("srgbClr", "schemeClr", "sysClr", "prstClr") for ch in el):
+                orig = self._eval_dml_container_color(el, palette)
+                if orig is not None:
+                    par = parent_map.get(el)
+                    par_ln = _lname(par.tag) if par is not None else ""
+                    if par_ln == "ln" or ln in ("gridlineMajor", "gridlineMinor", "border", "tickMark"):
+                        mapped = map_color(orig, "border", self.theme, bg_surf.mapped_rgb, bg_surf.orig_Y)
+                    elif wcag_luminance(orig) >= 0.85:
+                        mapped = map_color(orig, "surface", self.theme, bg_surf.mapped_rgb, bg_surf.orig_Y)
+                    else:
+                        mapped = ensure_contrast(orig, bg_surf.mapped_rgb, 3.5, self.theme.primary_ink, max_L=0.84)
+                    self._replace_dml_color(el, mapped)
+
+    def _process_diagram_tree(
+        self,
+        dgm_root: etree._Element,
+        page_surf: Surface,
+        palette: ThemePalette,
+        style_info: StyleInfo,
+        w_ns: str,
+        is_wm_part: bool,
+    ) -> None:
+        """Adapt SmartArt diagram colors*.xml, data*.xml, and drawing*.xml parts."""
+        dark_text_surf = Surface(mapped_rgb=self.theme.surface_card, orig_Y=0.05)
+
+        def walk_dgm(node: etree._Element) -> None:
+            for ch in node:
+                ln = _lname(ch.tag)
+                if ln in ("sp", "wsp"):
+                    self._process_dml_shape(
+                        ch, page_surf, palette, style_info, w_ns, is_wm_part, fill_missing_text=True
+                    )
+                elif ln in ("txBody", "txPr"):
+                    self._process_dml_text_body(ch, dark_text_surf, palette, fill_missing=True)
+                elif ln == "spPr":
+                    self._process_dml_fill(ch, page_surf, palette, role="surface")
+                    ln_el = _child(ch, "ln")
+                    if ln_el is not None and _child(ln_el, "noFill") is None:
+                        self._process_dml_fill(ln_el, page_surf, palette, role="border")
+                elif ln in ("fillClrLst", "linClrLst", "txFillClrLst", "txLinClrLst", "effectClrLst"):
+                    if ln in ("txFillClrLst", "txLinClrLst"):
+                        role = "text"
+                        s_ctx = dark_text_surf
+                    elif ln == "fillClrLst":
+                        role = "surface"
+                        s_ctx = page_surf
+                    else:
+                        role = "border"
+                        s_ctx = page_surf
+                    for clr_node in list(ch):
+                        if _lname(clr_node.tag) in ("srgbClr", "schemeClr", "sysClr", "prstClr"):
+                            a_ns = _ns_of(clr_node)
+                            base = self._eval_dml_color_node(clr_node, palette)
+                            if base is not None:
+                                mapped = map_color(base, role, self.theme, s_ctx.mapped_rgb, s_ctx.orig_Y)
+                                alphas = [c for c in clr_node if _lname(c.tag) in ("alpha", "alphaMod", "alphaOff")]
+                                new_el = etree.Element(f"{{{a_ns}}}srgbClr")
+                                new_el.set("val", _to_ooxml_hex(mapped))
+                                for al in alphas:
+                                    new_el.append(al)
+                                idx = list(ch).index(clr_node)
+                                ch.remove(clr_node)
+                                ch.insert(idx, new_el)
+                else:
+                    walk_dgm(ch)
+
+        walk_dgm(dgm_root)
+
+    def _dispatch_wml_child(
+        self,
+        child: etree._Element,
+        enc_surf: Surface,
+        palette: ThemePalette,
+        style_info: StyleInfo,
+        w_ns: str,
+        is_wm_part: bool,
+        inherited_fg: Optional[RGB] = None,
+        explicit_fg: bool = False,
+    ) -> None:
+        """Dispatch a single OOXML child element across WML, numbering, OMML, DML, and VML trees."""
+        ln = _lname(child.tag)
+
+        if ln == "sectPr":
+            pg_bdr = _child(child, "pgBorders")
+            if pg_bdr is not None:
+                self._rewrite_borders(pg_bdr, palette, w_ns)
+        elif ln == "tbl":
+            self._process_table(child, enc_surf, palette, style_info, w_ns, is_wm_part)
+        elif ln == "p":
+            self._process_paragraph(child, enc_surf, palette, style_info, w_ns, is_wm_part)
+        elif ln == "r":
+            self._process_run(child, enc_surf, palette, style_info, w_ns, is_wm_part, inherited_fg, explicit_fg)
+        elif ln == "rPr":
+            # Handles direct <w:rPr> inside <w:lvl> (numbering.xml) and <m:ctrlPr> (OMML)
+            if _ns_of(child) == w_ns:
+                self._rewrite_rpr_colors(
+                    child,
+                    enc_surf,
+                    palette,
+                    w_ns,
+                    inherited_fg or style_info.default_ink,
+                    force_min_cr=5.5,
+                    explicit_inherited=explicit_fg,
+                )
+        elif ln == "pPr":
+            if _ns_of(child) == w_ns:
+                p_surf = enc_surf
+                pbdr = _child(child, "pBdr")
+                if pbdr is not None:
+                    self._rewrite_borders(pbdr, palette, w_ns)
+                shd = _child(child, "shd")
+                if shd is not None:
+                    p_surf = self._rewrite_shd(shd, p_surf, palette, w_ns)
+                prpr = _child(child, "rPr")
+                if prpr is not None:
+                    self._rewrite_rpr_colors(
+                        prpr,
+                        p_surf,
+                        palette,
+                        w_ns,
+                        inherited_fg or style_info.default_ink,
+                        force_min_cr=5.5,
+                        explicit_inherited=explicit_fg,
+                    )
+        elif ln in ("wsp", "sp"):
+            self._process_dml_shape(child, enc_surf, palette, style_info, w_ns, is_wm_part)
+        elif ln in ("wgp", "grpSp"):
+            grp_surf = enc_surf
+            grp_pr = _child(child, "grpSpPr")
+            if grp_pr is not None and _child(grp_pr, "noFill") is None:
+                res_g = self._process_dml_fill(grp_pr, enc_surf, palette, role="surface")
+                if res_g is not None:
+                    grp_surf = res_g
+            self._process_wml_tree(child, grp_surf, palette, style_info, w_ns, is_wm_part)
+        elif ln == "pic":
+            sp_pr = _child(child, "spPr")
+            if sp_pr is not None:
+                if _child(sp_pr, "noFill") is None:
+                    self._process_dml_fill(sp_pr, enc_surf, palette, role="surface")
+                ln_el = _child(sp_pr, "ln")
+                if ln_el is not None and _child(ln_el, "noFill") is None:
+                    self._process_dml_fill(ln_el, enc_surf, palette, role="border")
+        elif ln in ("shape", "rect", "roundrect", "oval", "line", "polyline"):
+            self._process_vml_element(child, enc_surf, palette, style_info, w_ns, is_wm_part)
+        elif ln == "AlternateContent":
+            for branch in child:
+                if _lname(branch.tag) in ("Choice", "Fallback"):
+                    self._process_wml_tree(
+                        branch, enc_surf, palette, style_info, w_ns, is_wm_part, inherited_fg, explicit_fg
+                    )
+        elif ln in ("txbxContent", "textbox"):
+            self._process_wml_tree(child, enc_surf, palette, style_info, w_ns, is_wm_part)
+        elif (not ln.endswith("Pr")) or (ln in OMML_PR_TAGS):
+            if ln not in ("tcPr", "tblPr", "trPr", "grpSpPr", "spPr", "docDefaults"):
+                self._process_wml_tree(
+                    child, enc_surf, palette, style_info, w_ns, is_wm_part, inherited_fg, explicit_fg
+                )
 
     def _process_wml_tree(
         self,
@@ -1743,31 +2115,33 @@ class DocxDarkModeConverter:
         style_info: StyleInfo,
         w_ns: str,
         is_wm_part: bool,
+        inherited_fg: Optional[RGB] = None,
+        explicit_fg: bool = False,
     ) -> None:
-        """Recursively walk WML containers tracking enclosing surface stack."""
+        """Recursively walk WML, numbering, OMML, DML, and VML containers tracking enclosing surface."""
         for child in node:
-            ln = _lname(child.tag)
+            self._dispatch_wml_child(child, enc_surf, palette, style_info, w_ns, is_wm_part, inherited_fg, explicit_fg)
 
-            if ln == "sectPr":
-                pg_bdr = _child(child, "pgBorders")
-                if pg_bdr is not None:
-                    self._rewrite_borders(pg_bdr, palette, w_ns)
-            elif ln == "tbl":
-                self._process_table(child, enc_surf, palette, style_info, w_ns, is_wm_part)
-            elif ln == "p":
-                self._process_paragraph(child, enc_surf, palette, style_info, w_ns, is_wm_part)
-            elif ln == "r":
-                self._process_run(child, enc_surf, palette, style_info, w_ns, is_wm_part)
-            elif ln in ("wsp", "sp"):
-                self._process_dml_shape(child, enc_surf, palette, style_info, w_ns, is_wm_part)
-            elif ln in ("shape", "rect", "roundrect", "oval", "line", "polyline"):
-                self._process_vml_element(child, enc_surf, palette, style_info, w_ns, is_wm_part)
-            elif ln == "AlternateContent":
-                for branch in child:
-                    if _lname(branch.tag) in ("Choice", "Fallback"):
-                        self._process_wml_tree(branch, enc_surf, palette, style_info, w_ns, is_wm_part)
-            elif ln in ("body", "sdt", "sdtContent", "ins", "del", "hyperlink", "fldSimple", "smartTag", "customXml", "drawing", "inline", "anchor", "graphic", "graphicData", "wgp", "wpc", "pict", "group", "oMath", "oMathPara", "footnote", "endnote", "comment", "lvl"):
-                self._process_wml_tree(child, enc_surf, palette, style_info, w_ns, is_wm_part)
+    @staticmethod
+    def _iter_direct_wml_targets(
+        container: etree._Element, target_local: str, stop_locals: Sequence[str]
+    ) -> List[etree._Element]:
+        """Collect target_local elements through sdt/ins/del wrappers without entering nested tables/rows."""
+        out: List[etree._Element] = []
+        stop_set = set(stop_locals)
+
+        def walk(el: etree._Element) -> None:
+            for ch in el:
+                cl = _lname(ch.tag)
+                if cl == target_local:
+                    out.append(ch)
+                elif cl in stop_set:
+                    continue
+                else:
+                    walk(ch)
+
+        walk(container)
+        return out
 
     def _process_table(
         self,
@@ -1803,7 +2177,7 @@ class DocxDarkModeConverter:
             if shd is not None:
                 tbl_surf = self._rewrite_shd(shd, tbl_surf, palette, w_ns)
 
-        rows = _children(tbl, "tr")
+        rows = self._iter_direct_wml_targets(tbl, "tr", ("tbl", "tr", "tblPr", "tcPr", "tblGrid"))
         num_rows = len(rows)
         for r_idx, tr in enumerate(rows):
             row_surf = tbl_surf
@@ -1818,7 +2192,7 @@ class DocxDarkModeConverter:
                     if es is not None:
                         row_surf = self._rewrite_shd(es, row_surf, palette, w_ns)
 
-            cells = _children(tr, "tc")
+            cells = self._iter_direct_wml_targets(tr, "tc", ("tbl", "tr", "tc", "trPr"))
             num_cols = len(cells)
             for c_idx, tc in enumerate(cells):
                 cell_surf = self._resolve_cell_style_surface(
@@ -1844,6 +2218,8 @@ class DocxDarkModeConverter:
         is_wm_part: bool,
     ) -> None:
         p_surf = enc_surf
+        p_fg: Optional[RGB] = None
+        p_explicit_fg = False
         ppr = _child(p, "pPr")
         if ppr is not None:
             ps = _child(ppr, "pStyle")
@@ -1851,6 +2227,9 @@ class DocxDarkModeConverter:
                 sid = _w_get(ps, "val", w_ns) or ""
                 if sid in style_info.p_surfaces:
                     p_surf = style_info.p_surfaces[sid]
+                if sid in style_info.r_colors:
+                    p_fg = style_info.r_colors[sid][0]
+                    p_explicit_fg = True
             pbdr = _child(ppr, "pBdr")
             if pbdr is not None:
                 self._rewrite_borders(pbdr, palette, w_ns)
@@ -1859,9 +2238,23 @@ class DocxDarkModeConverter:
                 p_surf = self._rewrite_shd(shd, p_surf, palette, w_ns)
             p_rpr = _child(ppr, "rPr")
             if p_rpr is not None:
-                self._rewrite_rpr_colors(p_rpr, p_surf, palette, w_ns, style_info.default_ink)
+                _, pr_fg = self._rewrite_rpr_colors(
+                    p_rpr,
+                    p_surf,
+                    palette,
+                    w_ns,
+                    p_fg or style_info.default_ink,
+                    force_min_cr=5.5,
+                    explicit_inherited=p_explicit_fg,
+                )
+                if pr_fg is not None:
+                    p_fg = pr_fg
+                    p_explicit_fg = True
 
-        self._process_wml_tree(p, p_surf, palette, style_info, w_ns, is_wm_part)
+        for ch in p:
+            if ch is ppr:
+                continue
+            self._dispatch_wml_child(ch, p_surf, palette, style_info, w_ns, is_wm_part, p_fg, p_explicit_fg)
 
     def _process_run(
         self,
@@ -1871,25 +2264,47 @@ class DocxDarkModeConverter:
         style_info: StyleInfo,
         w_ns: str,
         is_wm_part: bool,
+        inherited_fg: Optional[RGB] = None,
+        explicit_fg: bool = False,
     ) -> None:
-        rpr = _child(r, "rPr")
-        inherited_fg = style_info.default_ink
-        if rpr is not None:
-            rs = _child(rpr, "rStyle")
+        # For OMML math runs (<m:r>), ensure we only inspect <w:rPr> and place synthetic <w:rPr> after <m:rPr>
+        w_rpr = next((ch for ch in r if _lname(ch.tag) == "rPr" and _ns_of(ch) == w_ns), None)
+        eff_fg = inherited_fg if inherited_fg is not None else style_info.default_ink
+        eff_explicit = explicit_fg
+        if w_rpr is not None:
+            rs = _child(w_rpr, "rStyle")
             if rs is not None:
                 sid = _w_get(rs, "val", w_ns) or ""
                 if sid in style_info.r_colors:
-                    inherited_fg = style_info.r_colors[sid][0]
-            self._rewrite_rpr_colors(rpr, enc_surf, palette, w_ns, inherited_fg)
-        elif enc_surf.orig_Y < 0.35 or wcag_contrast(inherited_fg, enc_surf.mapped_rgb) < 5.5:
-            # Bare run inside dark/colored container needs explicit light ink
-            rpr = etree.Element(f"{{{w_ns}}}rPr")
-            clr = etree.SubElement(rpr, f"{{{w_ns}}}color")
-            safe_fg = ensure_contrast(inherited_fg, enc_surf.mapped_rgb, 7.0, self.theme.primary_ink)
-            _w_set(clr, "val", _to_ooxml_hex(safe_fg), w_ns)
-            r.insert(0, rpr)
+                    eff_fg = style_info.r_colors[sid][0]
+                    eff_explicit = True
+            self._rewrite_rpr_colors(
+                w_rpr,
+                enc_surf,
+                palette,
+                w_ns,
+                eff_fg,
+                force_min_cr=5.5,
+                explicit_inherited=eff_explicit,
+            )
+        else:
+            req_cr = 5.5 if eff_explicit else 7.0
+            if enc_surf.orig_Y < 0.35 or wcag_contrast(eff_fg, enc_surf.mapped_rgb) < req_cr:
+                # Bare run inside dark/colored container needs explicit light/contrasting ink
+                new_rpr = etree.Element(f"{{{w_ns}}}rPr")
+                clr = etree.SubElement(new_rpr, f"{{{w_ns}}}color")
+                safe_fg = ensure_contrast(eff_fg, enc_surf.mapped_rgb, req_cr, self.theme.primary_ink)
+                _w_set(clr, "val", _to_ooxml_hex(safe_fg), w_ns)
+                insert_at = next(
+                    (idx + 1 for idx, ch in enumerate(r) if _lname(ch.tag) == "rPr" and _ns_of(ch) != w_ns),
+                    0,
+                )
+                r.insert(insert_at, new_rpr)
 
-        self._process_wml_tree(r, enc_surf, palette, style_info, w_ns, is_wm_part)
+        for ch in r:
+            if _lname(ch.tag) == "rPr" and _ns_of(ch) == w_ns:
+                continue
+            self._dispatch_wml_child(ch, enc_surf, palette, style_info, w_ns, is_wm_part, inherited_fg, explicit_fg)
 
     def _collect_media_contexts(
         self,
@@ -1928,10 +2343,10 @@ class DocxDarkModeConverter:
             is_hf = part_name.startswith(("word/header", "word/footer"))
             root = etree.fromstring(raw, XML_PARSER)
 
-            # Inspect each drawing/pict referencing an rId
+            # Inspect each drawing/pict/SVG referencing an rId
             for el in root.iter():
                 ln = _lname(el.tag)
-                if ln in ("blip", "imagedata"):
+                if ln in ("blip", "imagedata", "svgBlip"):
                     rid = el.get(f"{{{r_ns}}}embed") or el.get(f"{{{r_ns}}}id") or el.get("id")
                     if not rid or rid not in rid_to_target:
                         continue
@@ -1982,6 +2397,196 @@ class DocxDarkModeConverter:
         p = Path(part_name)
         return str(p.parent / "_rels" / f"{p.name}.rels").replace("\\", "/")
 
+    @staticmethod
+    def _parse_css_color(raw: str) -> Optional[Tuple[RGB, Optional[float]]]:
+        """Parse CSS color string (#hex, rgb/rgba, hsl/hsla, named color) into (rgb, alpha)."""
+        s = raw.strip()
+        if "!" in s:
+            s = s.split("!", 1)[0].strip()
+        sl = s.lower()
+        if sl in ("", "none", "transparent", "inherit", "currentcolor", "context-fill", "context-stroke") or sl.startswith("url("):
+            return None
+        try:
+            m_rgba = re.match(r"^(rgb|hsl)a\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)$", sl)
+            if m_rgba:
+                fn, c0, c1, c2, a_raw = m_rgba.groups()
+                rgb_tup = ImageColor.getrgb(f"{fn}({c0},{c1},{c2})")
+                a_str = a_raw.strip()
+                a_val = float(a_str[:-1]) / 100.0 if a_str.endswith("%") else float(a_str)
+                a_val = max(0.0, min(1.0, a_val))
+                return ((rgb_tup[0] / 255.0, rgb_tup[1] / 255.0, rgb_tup[2] / 255.0), a_val)
+            res = ImageColor.getrgb(s)
+            if len(res) >= 4:
+                return ((res[0] / 255.0, res[1] / 255.0, res[2] / 255.0), res[3] / 255.0)
+            return ((res[0] / 255.0, res[1] / 255.0, res[2] / 255.0), None)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _format_css_color(rgb: RGB, alpha: Optional[float]) -> str:
+        if alpha is not None and alpha < 0.999:
+            r = max(0, min(255, int(round(rgb[0] * 255.0))))
+            g = max(0, min(255, int(round(rgb[1] * 255.0))))
+            b = max(0, min(255, int(round(rgb[2] * 255.0))))
+            return f"rgba({r},{g},{b},{alpha:.3f})"
+        return _to_vml_hex(rgb)
+
+    @staticmethod
+    def _parse_svg_num(val: Optional[str]) -> Optional[float]:
+        if not val:
+            return None
+        m = re.match(r"^\s*([+-]?(?:\d+\.?\d*|\.\d+))", val)
+        return float(m.group(1)) if m else None
+
+    def _adapt_svg_bytes(self, raw_bytes: bytes, dark_bg: bool = False) -> Optional[bytes]:
+        """Rewrite embedded SVG vector fills, strokes, stops, CSS rules, & unstyled black shapes cleanly."""
+        try:
+            svg_root = etree.fromstring(raw_bytes, XML_PARSER)
+        except Exception:
+            return None
+        if _lname(svg_root.tag) != "svg":
+            return None
+
+        vb_w, vb_h = 100.0, 100.0
+        vb_str = svg_root.get("viewBox")
+        if vb_str:
+            parts = re.split(r"[\s,]+", vb_str.strip())
+            if len(parts) == 4:
+                try:
+                    vb_w = max(1.0, float(parts[2]))
+                    vb_h = max(1.0, float(parts[3]))
+                except ValueError:
+                    pass
+        else:
+            pw = self._parse_svg_num(svg_root.get("width"))
+            ph = self._parse_svg_num(svg_root.get("height"))
+            if pw and ph:
+                vb_w, vb_h = max(1.0, pw), max(1.0, ph)
+
+        base_surf = Surface(
+            mapped_rgb=self.theme.surface_card if dark_bg else self.theme.bg,
+            orig_Y=0.05 if dark_bg else 1.0,
+        )
+        style_fill_selectors: set = set()
+
+        def map_css_prop(prop: str, val_str: str, cur_surf: Surface, force_surface: bool = False) -> Optional[str]:
+            parsed = self._parse_css_color(val_str)
+            if parsed is None:
+                return None
+            rgb, alpha = parsed
+            orig_y = wcag_luminance(rgb)
+            if prop == "background-color" or force_surface or (prop == "fill" and orig_y >= 0.85):
+                role = "surface"
+            elif prop == "stroke":
+                from .colors import rgb_to_oklch_scalar
+                _, chroma, _ = rgb_to_oklch_scalar(rgb)
+                role = "border" if chroma < 0.032 else "text"
+            else:
+                role = "text"
+            mapped = map_color(rgb, role, self.theme, cur_surf.mapped_rgb, cur_surf.orig_Y)
+            return self._format_css_color(mapped, alpha)
+
+        def rewrite_css_decl(text: str, cur_surf: Surface) -> str:
+            def repl(m: re.Match[str]) -> str:
+                prop = m.group(1).lower()
+                val = m.group(2)
+                new_val = map_css_prop(prop, val, cur_surf)
+                return f"{m.group(1)}:{new_val}" if new_val is not None else m.group(0)
+
+            return re.sub(
+                r"\b(fill|stroke|color|stop-color|background-color)\s*:\s*([^;}\n]+)",
+                repl,
+                text,
+                flags=re.IGNORECASE,
+            )
+
+        for st_el in svg_root.iter():
+            if _lname(st_el.tag) == "style" and st_el.text:
+                for sel_str, body_str in re.findall(r"([^{}]+)\{([^}]+)\}", st_el.text):
+                    if re.search(r"(?<![a-z-])fill\s*:", body_str, flags=re.IGNORECASE):
+                        for s_tok in sel_str.split(","):
+                            style_fill_selectors.add(s_tok.strip().lower())
+                st_el.text = rewrite_css_decl(st_el.text, base_surf)
+
+        prim_tags = {"path", "circle", "ellipse", "polygon", "polyline", "text", "tspan", "rect"}
+
+        def _matched_style_fill(el: etree._Element, ln: str) -> bool:
+            if not style_fill_selectors:
+                return False
+            if "*" in style_fill_selectors or "svg" in style_fill_selectors or ln.lower() in style_fill_selectors:
+                return True
+            for cls in (el.get("class") or "").split():
+                if f".{cls.lower()}" in style_fill_selectors or f"{ln.lower()}.{cls.lower()}" in style_fill_selectors:
+                    return True
+            el_id = el.get("id")
+            if el_id and f"#{el_id.lower()}" in style_fill_selectors:
+                return True
+            return False
+
+        def walk_svg(el: etree._Element, cur_fill_set: bool, cur_surf: Surface) -> None:
+            ln = _lname(el.tag)
+            is_bg_rect = False
+            if ln == "rect":
+                rw_str, rh_str = (el.get("width") or ""), (el.get("height") or "")
+                pct_w = rw_str.strip().endswith("%") and (self._parse_svg_num(rw_str) or 0.0) >= 35.0
+                pct_h = rh_str.strip().endswith("%") and (self._parse_svg_num(rh_str) or 0.0) >= 35.0
+                rw_n = self._parse_svg_num(rw_str) or 0.0
+                rh_n = self._parse_svg_num(rh_str) or 0.0
+                is_bg_rect = (pct_w and pct_h) or (rw_n >= 0.35 * vb_w and rh_n >= 0.35 * vb_h)
+
+            next_surf = cur_surf
+            has_local_fill = ("fill" in el.attrib) or _matched_style_fill(el, ln)
+
+            style_attr = el.get("style")
+            if style_attr:
+                if re.search(r"(?<![a-z-])fill\s*:", style_attr, flags=re.IGNORECASE):
+                    has_local_fill = True
+                el.set("style", rewrite_css_decl(style_attr, cur_surf))
+
+            if ln == "stop" and "stop-color" in el.attrib:
+                sc_parsed = self._parse_css_color(el.get("stop-color") or "")
+                if sc_parsed is not None:
+                    sc_rgb, sc_a = sc_parsed
+                    sc_role = "surface" if wcag_luminance(sc_rgb) >= 0.70 else "text"
+                    sc_m = map_color(sc_rgb, sc_role, self.theme, cur_surf.mapped_rgb, cur_surf.orig_Y)
+                    el.set("stop-color", self._format_css_color(sc_m, sc_a))
+
+            if "fill" in el.attrib:
+                f_raw = el.get("fill") or ""
+                f_parsed = self._parse_css_color(f_raw)
+                if f_parsed is not None:
+                    f_rgb, f_a = f_parsed
+                    f_y = wcag_luminance(f_rgb)
+                    if is_bg_rect or (ln == "rect" and f_y >= 0.80):
+                        m_rgb = map_color(f_rgb, "surface", self.theme, cur_surf.mapped_rgb, cur_surf.orig_Y)
+                        el.set("fill", self._format_css_color(m_rgb, f_a))
+                        next_surf = Surface(mapped_rgb=m_rgb, orig_Y=f_y)
+                    else:
+                        m_rgb = map_color(f_rgb, "text", self.theme, cur_surf.mapped_rgb, cur_surf.orig_Y)
+                        el.set("fill", self._format_css_color(m_rgb, f_a))
+
+            if "stroke" in el.attrib:
+                s_val = map_css_prop("stroke", el.get("stroke") or "", cur_surf)
+                if s_val is not None:
+                    el.set("stroke", s_val)
+
+            if "color" in el.attrib:
+                c_val = map_css_prop("color", el.get("color") or "", cur_surf)
+                if c_val is not None:
+                    el.set("color", c_val)
+
+            # Explicit SVG spec default: unstyled primitives default to fill="black"
+            child_fill_set = cur_fill_set or has_local_fill
+            if ln in prim_tags and (not has_local_fill) and (not cur_fill_set) and not is_bg_rect:
+                def_black = map_color((0.0, 0.0, 0.0), "text", self.theme, cur_surf.mapped_rgb, cur_surf.orig_Y)
+                el.set("fill", _to_vml_hex(def_black))
+
+            for ch in el:
+                walk_svg(ch, child_fill_set, next_surf)
+
+        walk_svg(svg_root, False, base_surf)
+        return etree.tostring(svg_root, xml_declaration=True, encoding="UTF-8")
+
     def _adapt_media_entries(
         self,
         entries: Dict[str, bytes],
@@ -1990,7 +2595,7 @@ class DocxDarkModeConverter:
         stats: Dict[str, Any],
         progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
     ) -> Dict[Tuple[str, str], str]:
-        """Adapt word/media/* images per context without corrupting shared targets; returns (rel_path, rId) -> new_target."""
+        """Adapt word/media/* images (and inline SVGs) per context; returns (rel_path, rId) -> new_target."""
         remap: Dict[Tuple[str, str], str] = {}
         seen_paths: Dict[str, int] = {}
         for mpath, is_wm, dark_bg in contexts:
@@ -2004,6 +2609,31 @@ class DocxDarkModeConverter:
         for item_idx, ((mpath, is_wm, dark_bg), refs) in enumerate(contexts.items()):
             try:
                 ext = Path(mpath).suffix.lower()
+                if ext == ".svg":
+                    if is_wm and self.watermarks == "keep-original":
+                        continue
+                    out_svg = self._adapt_svg_bytes(entries[mpath], dark_bg=dark_bg)
+                    if out_svg is None:
+                        continue
+                    stats["images_adapted"] += 1
+                    need_clone = seen_paths.get(mpath, 1) > 1
+                    if not need_clone:
+                        entries[mpath] = out_svg
+                    else:
+                        stem = Path(mpath).stem
+                        role_tag = "dk" if dark_bg else "dm"
+                        new_path = f"word/media/{stem}_{role_tag}.svg"
+                        idx = 1
+                        while new_path in entries and new_path != mpath:
+                            idx += 1
+                            new_path = f"word/media/{stem}_{role_tag}_{idx}.svg"
+                        entries[new_path] = out_svg
+                        for rpath, rid in refs:
+                            part_dir = posixpath.dirname(posixpath.dirname(rpath))
+                            remap[(rpath, rid)] = posixpath.relpath(new_path, part_dir or ".")
+                    continue
+
+                # Binary vector metafiles (.emf/.wmf) lack pure-Python vector GDI parsers; skip safely without crashing.
                 if ext not in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif"):
                     continue
                 try:
@@ -2075,6 +2705,7 @@ class DocxDarkModeConverter:
             by_rels.setdefault(rpath, {})[rid] = new_tgt
 
         needs_png_ct = any(t.lower().endswith(".png") for t in remap.values())
+        needs_svg_ct = any(t.lower().endswith(".svg") for t in remap.values())
         for rpath, mapping in by_rels.items():
             if rpath not in entries:
                 continue
@@ -2085,16 +2716,26 @@ class DocxDarkModeConverter:
                     rel.set("Target", mapping[rid])
             entries[rpath] = self._serialize_xml(rels_root)
 
-        if needs_png_ct and "[Content_Types].xml" in entries:
+        if (needs_png_ct or needs_svg_ct) and "[Content_Types].xml" in entries:
             ct_root = etree.fromstring(entries["[Content_Types].xml"], XML_PARSER)
-            has_png = any(
+            changed_ct = False
+            if needs_png_ct and not any(
                 _lname(el.tag) == "Default" and (el.get("Extension") or "").lower() == "png"
                 for el in ct_root
-            )
-            if not has_png:
+            ):
                 d = etree.SubElement(ct_root, f"{{{CT_NS}}}Default")
                 d.set("Extension", "png")
                 d.set("ContentType", "image/png")
+                changed_ct = True
+            if needs_svg_ct and not any(
+                _lname(el.tag) == "Default" and (el.get("Extension") or "").lower() == "svg"
+                for el in ct_root
+            ):
+                d = etree.SubElement(ct_root, f"{{{CT_NS}}}Default")
+                d.set("Extension", "svg")
+                d.set("ContentType", "image/svg+xml")
+                changed_ct = True
+            if changed_ct:
                 entries["[Content_Types].xml"] = self._serialize_xml(ct_root)
 
 

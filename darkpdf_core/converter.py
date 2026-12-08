@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import copy
+import io
 import math
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -16,11 +17,14 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pikepdf import ContentStreamInlineImage, ContentStreamInstruction, Name, Operator, PdfImage
 
-from .colors import RGB, Theme, ensure_contrast, get_theme, map_color, rgb_to_hex, rgb_to_oklch_scalar, wcag_luminance
+from .colors import RGB, Theme, _linear_to_srgb_scalar, ensure_contrast, get_theme, map_color, rgb_to_hex, rgb_to_oklch_scalar, wcag_luminance
 from .enhancer import (
     DocumentEnhancePlan,
     PageEnhancePlan,
     PageGeometryMeta,
+    _to_visual_bbox,
+    _to_visual_pt,
+    _visual_dims,
     analyze_document_enhancement,
     apply_outlines_to_pdf,
     inject_page_links,
@@ -158,6 +162,72 @@ class PaintedSurface:
     orig_Y: float
 
 
+class _SurfaceIndex:
+    """Spatial 2D grid index wrapping Z-ordered PaintedSurface records with exact reverse lookup semantics."""
+
+    def __init__(self, initial: PaintedSurface, cell_size: float = 24.0, tol: float = 0.5) -> None:
+        self._surfaces: List[PaintedSurface] = [initial]
+        self._cell = cell_size
+        self._tol = tol
+        self._grid: Dict[Tuple[int, int], List[int]] = {}
+        self._overflow: List[int] = []
+
+    def append(self, surf: PaintedSurface) -> None:
+        idx = len(self._surfaces)
+        self._surfaces.append(surf)
+        bx0, by0, bx1, by1 = surf.bbox
+        if bx1 < bx0 or by1 < by0:
+            return
+        tol = self._tol
+        cell = self._cell
+        cx0 = math.floor((bx0 - tol) / cell)
+        cy0 = math.floor((by0 - tol) / cell)
+        cx1 = math.floor((bx1 + tol) / cell)
+        cy1 = math.floor((by1 + tol) / cell)
+        nx = cx1 - cx0 + 1
+        ny = cy1 - cy0 + 1
+        if nx <= 0 or ny <= 0:
+            return
+        if nx * ny > 128:
+            self._overflow.append(idx)
+            return
+        grid = self._grid
+        for gx in range(cx0, cx1 + 1):
+            for gy in range(cy0, cy1 + 1):
+                key = (gx, gy)
+                bucket = grid.get(key)
+                if bucket is None:
+                    grid[key] = [idx]
+                else:
+                    bucket.append(idx)
+
+    def __len__(self) -> int:
+        return len(self._surfaces)
+
+    def __getitem__(self, item: Any) -> Any:
+        return self._surfaces[item]
+
+    def lookup(self, px: float, py: float) -> PaintedSurface:
+        gx = math.floor(px / self._cell)
+        gy = math.floor(py / self._cell)
+        best_idx = 0
+        tol = self._tol
+        surfaces = self._surfaces
+        bucket = self._grid.get((gx, gy))
+        if bucket:
+            for idx in reversed(bucket):
+                if _point_in_bbox(px, py, surfaces[idx].bbox, tol=tol):
+                    best_idx = idx
+                    break
+        for idx in reversed(self._overflow):
+            if idx <= best_idx:
+                break
+            if _point_in_bbox(px, py, surfaces[idx].bbox, tol=tol):
+                best_idx = idx
+                break
+        return surfaces[best_idx]
+
+
 @dataclass
 class ColorSpec:
     kind: str
@@ -177,6 +247,7 @@ class GState:
     emitted_RG: Optional[RGB] = None
     ca: float = 1.0
     CA: float = 1.0
+    bm_alpha_cap: float = 1.0
     tr: int = 0
     line_width: float = 1.0
     tl: float = 0.0
@@ -196,6 +267,7 @@ class GState:
             emitted_RG=self.emitted_RG,
             ca=self.ca,
             CA=self.CA,
+            bm_alpha_cap=self.bm_alpha_cap,
             tr=self.tr,
             line_width=self.line_width,
             tl=self.tl,
@@ -211,6 +283,386 @@ def _cmyk_to_rgb(c: float, m: float, y: float, k: float) -> RGB:
     y = max(0.0, min(1.0, y))
     k = max(0.0, min(1.0, k))
     return ((1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k))
+
+
+def _lab_to_srgb(L_star: float, a_star: float, b_star: float, wp: Tuple[float, float, float]) -> RGB:
+    """Convert CIE L*a*b* with arbitrary WhitePoint to D65 sRGB using Bradford adaptation."""
+    L_c = max(0.0, min(100.0, float(L_star)))
+    fy = (L_c + 16.0) / 116.0
+    fx = fy + float(a_star) / 500.0
+    fz = fy - float(b_star) / 200.0
+    d = 6.0 / 29.0
+    d2_3 = 3.0 * d * d
+    fx3 = fx * fx * fx if fx > d else d2_3 * (fx - 4.0 / 29.0)
+    fy3 = fy * fy * fy if fy > d else d2_3 * (fy - 4.0 / 29.0)
+    fz3 = fz * fz * fz if fz > d else d2_3 * (fz - 4.0 / 29.0)
+    Xn, Yn, Zn = wp
+    X, Y, Z = Xn * fx3, max(0.0, Yn * fy3), Zn * fz3
+
+    if abs(Xn - 0.95047) > 1e-3 or abs(Yn - 1.0) > 1e-3 or abs(Zn - 1.08883) > 1e-3:
+        rho = 0.8951 * X + 0.2664 * Y - 0.1614 * Z
+        gam = -0.7502 * X + 1.7135 * Y + 0.0367 * Z
+        bet = 0.0389 * X - 0.0685 * Y + 1.0296 * Z
+        rw = 0.8951 * Xn + 0.2664 * Yn - 0.1614 * Zn
+        gw = -0.7502 * Xn + 1.7135 * Yn + 0.0367 * Zn
+        bw = 0.0389 * Xn - 0.0685 * Yn + 1.0296 * Zn
+        # D65 cone response for (0.95047, 1.0, 1.08883)
+        rho *= 0.941306 / max(abs(rw), 1e-6)
+        gam *= 1.040417 / max(abs(gw), 1e-6)
+        bet *= 1.089533 / max(abs(bw), 1e-6)
+        X = 0.9869929 * rho - 0.1470543 * gam + 0.1599627 * bet
+        Y = 0.4323053 * rho + 0.5183603 * gam + 0.0492912 * bet
+        Z = -0.0085287 * rho + 0.0400428 * gam + 0.9684867 * bet
+
+    rl = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z
+    gl = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z
+    bl = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z
+    return (_linear_to_srgb_scalar(rl), _linear_to_srgb_scalar(gl), _linear_to_srgb_scalar(bl))
+
+
+def _tokenize_ps_calc(raw: str) -> List[Any]:
+    """Parse PostScript FunctionType 4 body into flat tokens & nested list procedures."""
+    tokens: List[Any] = []
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "%":
+            while i < n and raw[i] not in "\r\n":
+                i += 1
+        elif ch in "{}":
+            tokens.append(ch)
+            i += 1
+        else:
+            j = i
+            while j < n and (not raw[j].isspace()) and raw[j] not in "{}%":
+                j += 1
+            tokens.append(raw[i:j])
+            i = j
+
+    def parse_seq(idx: int) -> Tuple[List[Any], int]:
+        seq: List[Any] = []
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "}":
+                return seq, idx + 1
+            if tok == "{":
+                sub, idx = parse_seq(idx + 1)
+                seq.append(sub)
+            else:
+                seq.append(tok)
+                idx += 1
+        return seq, idx
+
+    top, _ = parse_seq(0)
+    if len(top) == 1 and isinstance(top[0], list):
+        return top[0]
+    return top
+
+
+def _eval_ps_calc(fn_stream: pikepdf.Stream, inputs: List[float], range_arr: List[float]) -> Optional[List[float]]:
+    """Evaluate bounded RPN stack ops for ISO 32000 PDF FunctionType 4."""
+    try:
+        raw = bytes(fn_stream.read_bytes()).decode("latin1", errors="ignore")
+        ops = _tokenize_ps_calc(raw)
+    except Exception:
+        return None
+    stk: List[Any] = list(inputs)
+    steps = [0]
+
+    def run_seq(seq: List[Any]) -> None:
+        for tok in seq:
+            steps[0] += 1
+            if steps[0] > 20000:
+                raise RuntimeError("ps step limit")
+            if isinstance(tok, list):
+                stk.append(tok)
+                continue
+            if tok == "true":
+                stk.append(True)
+                continue
+            if tok == "false":
+                stk.append(False)
+                continue
+            try:
+                stk.append(int(tok) if ("." not in tok and "e" not in tok and "E" not in tok) else float(tok))
+                continue
+            except ValueError:
+                pass
+            if tok == "dup":
+                stk.append(stk[-1])
+            elif tok == "exch":
+                b, a = stk.pop(), stk.pop()
+                stk.extend([b, a])
+            elif tok == "pop":
+                stk.pop()
+            elif tok == "copy":
+                k = int(stk.pop())
+                if k > 0:
+                    stk.extend(stk[-k:])
+            elif tok == "index":
+                k = int(stk.pop())
+                stk.append(stk[-(k + 1)])
+            elif tok == "roll":
+                j = int(stk.pop())
+                n_r = int(stk.pop())
+                if n_r > 0:
+                    slice_ = stk[-n_r:]
+                    j_mod = j % n_r
+                    stk[-n_r:] = slice_[-j_mod:] + slice_[:-j_mod] if j_mod else slice_
+            elif tok == "add":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a + b)
+            elif tok == "sub":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a - b)
+            elif tok == "mul":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a * b)
+            elif tok == "div":
+                b, a = float(stk.pop()), float(stk.pop())
+                stk.append(a / b if abs(b) > 1e-12 else 0.0)
+            elif tok == "idiv":
+                b, a = int(stk.pop()), int(stk.pop())
+                stk.append(int(a / b) if b != 0 else 0)
+            elif tok == "mod":
+                b, a = int(stk.pop()), int(stk.pop())
+                stk.append(a % b if b != 0 else 0)
+            elif tok == "neg":
+                stk.append(-stk.pop())
+            elif tok == "abs":
+                stk.append(abs(stk.pop()))
+            elif tok == "ceiling":
+                stk.append(float(math.ceil(float(stk.pop()))))
+            elif tok == "floor":
+                stk.append(float(math.floor(float(stk.pop()))))
+            elif tok == "round":
+                stk.append(float(math.floor(float(stk.pop()) + 0.5)))
+            elif tok == "truncate":
+                stk.append(float(math.trunc(float(stk.pop()))))
+            elif tok == "sqrt":
+                stk.append(math.sqrt(max(0.0, float(stk.pop()))))
+            elif tok == "exp":
+                b, a = float(stk.pop()), float(stk.pop())
+                stk.append(math.pow(max(0.0, a), b) if a < 0 and b % 1 != 0 else math.pow(a, b))
+            elif tok == "ln":
+                stk.append(math.log(max(1e-12, float(stk.pop()))))
+            elif tok == "log":
+                stk.append(math.log10(max(1e-12, float(stk.pop()))))
+            elif tok == "sin":
+                stk.append(math.sin(math.radians(float(stk.pop()))))
+            elif tok == "cos":
+                stk.append(math.cos(math.radians(float(stk.pop()))))
+            elif tok == "atan":
+                den, num = float(stk.pop()), float(stk.pop())
+                stk.append(math.degrees(math.atan2(num, den)) % 360.0)
+            elif tok == "min":
+                b, a = stk.pop(), stk.pop()
+                stk.append(min(a, b))
+            elif tok == "max":
+                b, a = stk.pop(), stk.pop()
+                stk.append(max(a, b))
+            elif tok == "cvi":
+                stk.append(int(float(stk.pop())))
+            elif tok == "cvr":
+                stk.append(float(stk.pop()))
+            elif tok == "and":
+                b, a = stk.pop(), stk.pop()
+                stk.append((a and b) if isinstance(a, bool) else (int(a) & int(b)))
+            elif tok == "or":
+                b, a = stk.pop(), stk.pop()
+                stk.append((a or b) if isinstance(a, bool) else (int(a) | int(b)))
+            elif tok == "xor":
+                b, a = stk.pop(), stk.pop()
+                stk.append((bool(a) ^ bool(b)) if isinstance(a, bool) else (int(a) ^ int(b)))
+            elif tok == "not":
+                a = stk.pop()
+                stk.append((not a) if isinstance(a, bool) else (~int(a)))
+            elif tok == "eq":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a == b)
+            elif tok == "ne":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a != b)
+            elif tok == "gt":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a > b)
+            elif tok == "ge":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a >= b)
+            elif tok == "lt":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a < b)
+            elif tok == "le":
+                b, a = stk.pop(), stk.pop()
+                stk.append(a <= b)
+            elif tok == "if":
+                proc, cond = stk.pop(), stk.pop()
+                if cond and isinstance(proc, list):
+                    run_seq(proc)
+            elif tok == "ifelse":
+                proc_f, proc_t, cond = stk.pop(), stk.pop(), stk.pop()
+                chosen = proc_t if cond else proc_f
+                if isinstance(chosen, list):
+                    run_seq(chosen)
+            else:
+                raise ValueError(f"Unsupported PS op {tok}")
+
+    try:
+        run_seq(ops)
+        n_out = len(range_arr) // 2 if len(range_arr) >= 2 else len(stk)
+        if len(stk) < n_out or n_out == 0:
+            return None
+        res = [float(x) for x in stk[-n_out:]]
+        if len(range_arr) >= 2 * n_out:
+            res = [max(range_arr[2 * i], min(range_arr[2 * i + 1], res[i])) for i in range(n_out)]
+        return res
+    except Exception:
+        return None
+
+
+def _eval_pdf_function(fn_obj: Any, raw_inputs: Sequence[float], depth: int = 0) -> Optional[List[float]]:
+    """Evaluate PDF FunctionTypes 0 (sampled), 2 (exponential), 3 (stitching), and 4 (PS calculator)."""
+    if depth > 8 or not isinstance(fn_obj, (pikepdf.Dictionary, pikepdf.Stream)):
+        return None
+    ftype = int(fn_obj.get("/FunctionType", -1))
+    domain = [float(x) for x in fn_obj.get("/Domain", [0.0, 1.0])]
+    m_in = max(1, len(domain) // 2)
+    inputs: List[float] = []
+    for i in range(m_in):
+        v = float(raw_inputs[i]) if i < len(raw_inputs) else 0.0
+        d0, d1 = domain[2 * i], domain[2 * i + 1]
+        if d0 > d1:
+            d0, d1 = d1, d0
+        inputs.append(max(d0, min(d1, v)))
+    range_arr = [float(x) for x in fn_obj.get("/Range", [])]
+
+    if ftype == 2:
+        c0 = [float(x) for x in fn_obj.get("/C0", [0.0])]
+        c1 = [float(x) for x in fn_obj.get("/C1", [1.0])]
+        n_exp = float(fn_obj.get("/N", 1.0))
+        x = inputs[0]
+        xp = 0.0 if (x == 0.0 and n_exp > 0.0) else math.pow(max(0.0, x), n_exp)
+        n_out = max(len(c0), len(c1))
+        out = [(c0[i] if i < len(c0) else 0.0) + xp * ((c1[i] if i < len(c1) else 1.0) - (c0[i] if i < len(c0) else 0.0)) for i in range(n_out)]
+        if len(range_arr) >= 2 * len(out):
+            out = [max(range_arr[2 * i], min(range_arr[2 * i + 1], out[i])) for i in range(len(out))]
+        return out
+
+    if ftype == 3:
+        fns = fn_obj.get("/Functions")
+        bounds = [float(x) for x in fn_obj.get("/Bounds", [])]
+        encode = [float(x) for x in fn_obj.get("/Encode", [])]
+        if not isinstance(fns, pikepdf.Array) or len(fns) == 0:
+            return None
+        d0, d1 = domain[0], domain[1]
+        x = inputs[0]
+        k = len(fns) - 1
+        for i, b in enumerate(bounds):
+            if x < b:
+                k = i
+                break
+        seg_lo = d0 if k == 0 else bounds[k - 1]
+        seg_hi = d1 if k >= len(bounds) else bounds[k]
+        enc_lo = encode[2 * k] if 2 * k + 1 < len(encode) else 0.0
+        enc_hi = encode[2 * k + 1] if 2 * k + 1 < len(encode) else 1.0
+        span = seg_hi - seg_lo
+        sub_x = enc_lo + ((x - seg_lo) / span) * (enc_hi - enc_lo) if abs(span) > 1e-12 else enc_lo
+        out = _eval_pdf_function(fns[k], [sub_x], depth + 1)
+        if out is not None and len(range_arr) >= 2 * len(out):
+            out = [max(range_arr[2 * i], min(range_arr[2 * i + 1], out[i])) for i in range(len(out))]
+        return out
+
+    if ftype == 0 and isinstance(fn_obj, pikepdf.Stream):
+        sizes = [max(1, int(s)) for s in fn_obj.get("/Size", [])]
+        bps = int(fn_obj.get("/BitsPerSample", 8))
+        if not sizes or bps not in (1, 2, 4, 8, 12, 16, 24, 32):
+            return None
+        n_out = len(range_arr) // 2
+        if n_out <= 0:
+            return None
+        total_grid = 1
+        for s in sizes:
+            total_grid *= s
+        if total_grid * n_out > 2_000_000:
+            return None
+        encode = [float(x) for x in fn_obj.get("/Encode", [])]
+        decode = [float(x) for x in fn_obj.get("/Decode", range_arr)]
+        try:
+            raw_bytes = bytes(fn_obj.read_bytes())
+        except Exception:
+            return None
+
+        coords: List[float] = []
+        for i in range(min(m_in, len(sizes))):
+            d0, d1 = domain[2 * i], domain[2 * i + 1]
+            e0 = encode[2 * i] if 2 * i + 1 < len(encode) else 0.0
+            e1 = encode[2 * i + 1] if 2 * i + 1 < len(encode) else float(sizes[i] - 1)
+            span = d1 - d0
+            pos = e0 + ((inputs[i] - d0) / span) * (e1 - e0) if abs(span) > 1e-12 else e0
+            coords.append(max(0.0, min(float(sizes[i] - 1), pos)))
+
+        max_sample = float((1 << bps) - 1)
+
+        def read_sample(sample_idx: int) -> float:
+            bit_off = sample_idx * bps
+            byte_off = bit_off >> 3
+            shift = bit_off & 7
+            needed = (shift + bps + 7) >> 3
+            if byte_off + needed > len(raw_bytes):
+                return 0.0
+            acc = 0
+            for b_i in range(needed):
+                acc = (acc << 8) | raw_bytes[byte_off + b_i]
+            drop_low = (needed << 3) - shift - bps
+            return float((acc >> drop_low) & ((1 << bps) - 1)) / max_sample
+
+        def read_vec(idxs: Sequence[int]) -> List[float]:
+            flat = 0
+            stride = 1
+            for dim_i, sz in enumerate(sizes):
+                flat += idxs[dim_i] * stride
+                stride *= sz
+            base_s = flat * n_out
+            return [read_sample(base_s + j) for j in range(n_out)]
+
+        dims = len(coords)
+        if dims <= 4:
+            lo_idx = [min(sizes[i] - 1, max(0, int(math.floor(coords[i])))) for i in range(dims)]
+            hi_idx = [min(sizes[i] - 1, lo_idx[i] + 1) for i in range(dims)]
+            frac = [coords[i] - lo_idx[i] for i in range(dims)]
+            accum = [0.0] * n_out
+            for corner in range(1 << dims):
+                w = 1.0
+                c_idx = []
+                for d_i in range(dims):
+                    use_hi = bool((corner >> d_i) & 1)
+                    w *= frac[d_i] if use_hi else (1.0 - frac[d_i])
+                    c_idx.append(hi_idx[d_i] if use_hi else lo_idx[d_i])
+                if w == 0.0:
+                    continue
+                v = read_vec(c_idx)
+                for j in range(n_out):
+                    accum[j] += w * v[j]
+        else:
+            nearest = [min(sizes[i] - 1, max(0, int(round(coords[i])))) for i in range(dims)]
+            accum = read_vec(nearest)
+
+        out = []
+        for j in range(n_out):
+            dec0 = decode[2 * j] if 2 * j + 1 < len(decode) else 0.0
+            dec1 = decode[2 * j + 1] if 2 * j + 1 < len(decode) else 1.0
+            val = dec0 + accum[j] * (dec1 - dec0)
+            if 2 * j + 1 < len(range_arr):
+                val = max(range_arr[2 * j], min(range_arr[2 * j + 1], val))
+            out.append(val)
+        return out
+
+    if ftype == 4 and isinstance(fn_obj, pikepdf.Stream):
+        return _eval_ps_calc(fn_obj, inputs, range_arr)
+
+    return None
 
 
 def _resolve_colorspace(cs_obj: Any, resources: Optional[pikepdf.Dictionary]) -> ColorSpec:
@@ -262,10 +714,27 @@ def _resolve_colorspace(cs_obj: Any, resources: Optional[pikepdf.Dictionary]) ->
                 return ColorSpec("SeparationAll", 1)
             alt = _resolve_colorspace(cs_obj[2], resources)
             return ColorSpec("Separation", 1, (alt, cs_obj[3]))
+        if family == "/DeviceN" and len(cs_obj) >= 4:
+            names = [str(n) for n in cs_obj[1]] if isinstance(cs_obj[1], pikepdf.Array) else []
+            n_comp = max(1, len(names))
+            if names and all(n == "/None" for n in names):
+                return ColorSpec("None", n_comp)
+            alt = _resolve_colorspace(cs_obj[2], resources)
+            return ColorSpec("DeviceN", n_comp, (alt, cs_obj[3]))
         if family == "/Pattern":
             return ColorSpec("Pattern", 0)
         if family == "/Lab":
-            return ColorSpec("Lab", 3)
+            wp = (0.95047, 1.0, 1.08883)
+            rng = (-100.0, 100.0, -100.0, 100.0)
+            if len(cs_obj) > 1 and isinstance(cs_obj[1], pikepdf.Dictionary):
+                d = cs_obj[1]
+                if "/WhitePoint" in d and len(d["/WhitePoint"]) >= 3:
+                    wp_v = [float(x) for x in d["/WhitePoint"][:3]]
+                    wp = (wp_v[0], wp_v[1], wp_v[2])
+                if "/Range" in d and len(d["/Range"]) >= 4:
+                    r_v = [float(x) for x in d["/Range"][:4]]
+                    rng = (r_v[0], r_v[1], r_v[2], r_v[3])
+            return ColorSpec("Lab", 3, (wp, rng))
 
     return ColorSpec("DeviceRGB", 3)
 
@@ -297,16 +766,23 @@ def _eval_color_operands(cs: ColorSpec, operands: Sequence[Any]) -> Optional[RGB
     if cs.kind == "Separation":
         alt, tint_fn = cs.extra
         t = max(0.0, min(1.0, nums[-1])) if nums else 1.0
-        if isinstance(tint_fn, pikepdf.Dictionary) and int(tint_fn.get("/FunctionType", 0)) == 2:
-            c0 = [float(x) for x in tint_fn.get("/C0", [0.0] * alt.n_comp)]
-            c1 = [float(x) for x in tint_fn.get("/C1", [1.0] * alt.n_comp)]
-            n_exp = float(tint_fn.get("/N", 1.0))
-            t_p = math.pow(t, n_exp)
-            vals = [c0[i] + t_p * (c1[i] - c0[i]) for i in range(min(len(c0), len(c1)))]
+        vals = _eval_pdf_function(tint_fn, [t])
+        if vals is not None:
             return _eval_color_operands(alt, vals)
         if alt.kind == "DeviceCMYK":
             return _cmyk_to_rgb(0.0, 0.0, 0.0, t)
         v = 1.0 - t
+        return (v, v, v)
+    if cs.kind == "DeviceN":
+        alt, tint_fn = cs.extra
+        n_c = max(1, cs.n_comp)
+        comp = nums[-n_c:] if len(nums) >= n_c else [0.0] * (n_c - len(nums)) + nums
+        vals = _eval_pdf_function(tint_fn, comp)
+        if vals is not None:
+            return _eval_color_operands(alt, vals)
+        # Fallback average ink density if tint function unparseable
+        mean_t = sum(max(0.0, min(1.0, c)) for c in comp) / float(max(1, len(comp)))
+        v = 1.0 - mean_t
         return (v, v, v)
     if cs.kind == "Indexed":
         base, hival, lut_bytes = cs.extra
@@ -314,12 +790,18 @@ def _eval_color_operands(cs: ColorSpec, operands: Sequence[Any]) -> Optional[RGB
         stride = max(1, base.n_comp)
         start = idx * stride
         if start + stride <= len(lut_bytes):
+            if base.kind == "Lab" and stride >= 3 and base.extra is not None:
+                _, rng = base.extra
+                L_s = (lut_bytes[start] / 255.0) * 100.0
+                a_s = rng[0] + (lut_bytes[start + 1] / 255.0) * (rng[1] - rng[0])
+                b_s = rng[2] + (lut_bytes[start + 2] / 255.0) * (rng[3] - rng[2])
+                return _eval_color_operands(base, [L_s, a_s, b_s])
             comp = [lut_bytes[start + i] / 255.0 for i in range(stride)]
             return _eval_color_operands(base, comp)
         return (0.0, 0.0, 0.0)
     if cs.kind == "Lab" and len(nums) >= 3:
-        L_star = max(0.0, min(100.0, nums[-3])) / 100.0
-        return (L_star, L_star, L_star)
+        wp = cs.extra[0] if cs.extra is not None else (0.95047, 1.0, 1.08883)
+        return _lab_to_srgb(nums[-3], nums[-2], nums[-1], wp)
     return (0.0, 0.0, 0.0)
 
 
@@ -336,6 +818,8 @@ class PageAnalysis:
     existing_rule_bboxes: List[BBox] = field(default_factory=list)
     existing_obstacle_bboxes: List[BBox] = field(default_factory=list)
     existing_link_rects: List[BBox] = field(default_factory=list)
+    dark_fg_bbox_keys: set = field(default_factory=set)
+    photo_placements: List[Tuple[pikepdf.Stream, Optional[pikepdf.Dictionary], BBox, bool, bool, bool]] = field(default_factory=list)
 
 
 class DarkModeConverter:
@@ -357,21 +841,215 @@ class DarkModeConverter:
         self.raster_dpi = raster_dpi
         self.enhance = enhance
         self._watermark_objgens: set = set()
+        self._ocg_info: Tuple[str, set, set] = ("/ON", set(), set())
         self._image_cache = _LRUCache(maxsize=32)
         self._form_cache = _LRUCache(maxsize=32)
-        self._gs_cache: Dict[Tuple[Any, float], pikepdf.Dictionary] = {}
+        self._gs_cache: Dict[Any, pikepdf.Dictionary] = {}
         self._shading_cache: Dict[Any, Tuple[pikepdf.Dictionary, RGB, float]] = {}
         self._pattern_cache: Dict[Any, Tuple[pikepdf.Dictionary, RGB, float]] = {}
         self._inline_counter = 0
 
     def _reset_caches(self) -> None:
         self._watermark_objgens.clear()
+        self._ocg_info = ("/ON", set(), set())
         self._image_cache.clear()
         self._form_cache.clear()
         self._gs_cache.clear()
         self._shading_cache.clear()
         self._pattern_cache.clear()
         self._inline_counter = 0
+
+    @staticmethod
+    def _build_ocg_context(pdf: pikepdf.Pdf) -> Tuple[str, set, set]:
+        """Parse /OCProperties /D (/BaseState, /ON, /OFF) from catalog."""
+        try:
+            ocp = pdf.Root.get("/OCProperties")
+            if not isinstance(ocp, pikepdf.Dictionary):
+                return ("/ON", set(), set())
+            d_dict = ocp.get("/D")
+            if not isinstance(d_dict, pikepdf.Dictionary):
+                return ("/ON", set(), set())
+            base_state = str(d_dict.get("/BaseState", "/ON"))
+            on_ogs = {obj.objgen for obj in d_dict.get("/ON", []) if isinstance(obj, pikepdf.Object)}
+            off_ogs = {obj.objgen for obj in d_dict.get("/OFF", []) if isinstance(obj, pikepdf.Object)}
+            return (base_state, on_ogs, off_ogs)
+        except Exception:
+            return ("/ON", set(), set())
+
+    def _is_oc_hidden(self, oc_obj: Any) -> bool:
+        """Return True iff an /OCG or /OCMD dictionary evaluates to hidden in default view state."""
+        if not isinstance(oc_obj, pikepdf.Dictionary):
+            return False
+        base_state, on_ogs, off_ogs = self._ocg_info
+
+        def ocg_on(g: Any) -> bool:
+            if not isinstance(g, pikepdf.Object):
+                return True
+            og = g.objgen
+            if og in off_ogs:
+                return False
+            if og in on_ogs:
+                return True
+            return base_state != "/OFF"
+
+        if oc_obj.get("/Type") == Name.OCMD:
+            ocgs_raw = oc_obj.get("/OCGs")
+            if isinstance(ocgs_raw, pikepdf.Dictionary):
+                ocgs = [ocgs_raw]
+            elif isinstance(ocgs_raw, pikepdf.Array):
+                ocgs = [g for g in ocgs_raw if isinstance(g, pikepdf.Dictionary)]
+            else:
+                return False
+            if not ocgs:
+                return False
+            policy = str(oc_obj.get("/P", "/AnyOn"))
+            states = [ocg_on(g) for g in ocgs]
+            if policy == "/AllOn":
+                return not all(states)
+            if policy == "/AnyOff":
+                return not any(not s for s in states)
+            if policy == "/AllOff":
+                return not all(not s for s in states)
+            return not any(states)  # /AnyOn default
+
+        return not ocg_on(oc_obj)
+
+    @staticmethod
+    def _normalize_image_filters(xobj: pikepdf.Stream) -> List[Tuple[str, Optional[pikepdf.Dictionary]]]:
+        """Return [(filter_name, decode_parms_or_None), ...] normalizing scalar and array /Filter + /DecodeParms."""
+        flt = xobj.get("/Filter")
+        parms = xobj.get("/DecodeParms")
+        if flt is None:
+            return []
+        if isinstance(flt, pikepdf.Name):
+            p0 = parms if isinstance(parms, pikepdf.Dictionary) else (
+                parms[0] if isinstance(parms, pikepdf.Array) and len(parms) > 0 and isinstance(parms[0], pikepdf.Dictionary) else None
+            )
+            return [(str(flt), p0)]
+        if isinstance(flt, pikepdf.Array):
+            out: List[Tuple[str, Optional[pikepdf.Dictionary]]] = []
+            for idx, f in enumerate(flt):
+                p_i: Optional[pikepdf.Dictionary] = None
+                if isinstance(parms, pikepdf.Array) and idx < len(parms) and isinstance(parms[idx], pikepdf.Dictionary):
+                    p_i = parms[idx]
+                elif isinstance(parms, pikepdf.Dictionary) and idx == 0:
+                    p_i = parms
+                out.append((str(f), p_i))
+            return out
+        return []
+
+    @classmethod
+    def _needs_pdfium_decode(cls, xobj: pikepdf.Stream) -> bool:
+        """Return True for compression filters/flags where PdfImage misses codecs or alpha (JBIG2, CCITT EOB=false, JPX SMaskInData)."""
+        for fname, dparms in cls._normalize_image_filters(xobj):
+            if fname == "/JBIG2Decode":
+                return True
+            if fname == "/CCITTFaxDecode" and isinstance(dparms, pikepdf.Dictionary):
+                if dparms.get("/EndOfBlock") is False:
+                    return True
+            if fname == "/JPXDecode" and int(xobj.get("/SMaskInData", 0)) > 0:
+                return True
+        return False
+
+    @staticmethod
+    def _decode_xobject_via_pdfium(
+        xobj: pikepdf.Stream, owner_resources: Optional[pikepdf.Dictionary] = None
+    ) -> Optional[Image.Image]:
+        """Render a single Image XObject in isolation via pypdfium2 (bypassing pikepdf unsupported filters)."""
+        try:
+            w = max(1, int(xobj.get("/Width", 1)))
+            h = max(1, int(xobj.get("/Height", 1)))
+            with pikepdf.Pdf.new() as tmp:
+                tp = tmp.add_blank_page(page_size=(w, h))
+                xclone = tmp.copy_foreign(xobj)
+                # Strip separate /SMask so base layer decodes cleanly without alpha premultiplication loss;
+                # _decode_image_xobject_pil decodes and attaches separate /SMask afterwards.
+                if "/SMask" in xclone:
+                    del xclone["/SMask"]
+                res_dict = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=tmp.make_indirect(xclone)))
+                if isinstance(owner_resources, pikepdf.Dictionary) and isinstance(
+                    owner_resources.get("/ColorSpace"), pikepdf.Dictionary
+                ):
+                    cs_sub = pikepdf.Dictionary()
+                    for k, v in owner_resources["/ColorSpace"].items():
+                        try:
+                            cs_sub[k] = tmp.copy_foreign(v) if isinstance(v, pikepdf.Object) and v.is_indirect else v
+                        except Exception:
+                            pass
+                    if len(cs_sub) > 0:
+                        res_dict[Name.ColorSpace] = cs_sub
+                tp[Name.Resources] = res_dict
+                tp[Name.Contents] = tmp.make_stream(f"q {w} 0 0 {h} 0 0 cm /Im Do Q".encode("ascii"))
+                buf = io.BytesIO()
+                tmp.save(buf)
+
+            doc = pdfium.PdfDocument(buf.getvalue())
+            try:
+                scale = min(1.0, 6000.0 / float(max(w, h)))
+                bm = doc[0].render(scale=scale, fill_color=(0, 0, 0, 0))
+                ren = bm.to_pil()
+                bm.close()
+            finally:
+                doc.close()
+
+            if ren.mode != "RGBA":
+                ren = ren.convert("RGBA")
+            a_min, a_max = ren.getchannel("A").getextrema()
+            if a_max == 0:
+                return None
+
+            has_embedded_alpha = (
+                int(xobj.get("/SMaskInData", 0)) > 0
+                or ("/Mask" in xobj)
+                or bool(xobj.get("/ImageMask", False))
+            )
+            if has_embedded_alpha and a_min <= 253:
+                return ren
+
+            rgb_out = ren.convert("RGB")
+            bpc = int(xobj.get("/BitsPerComponent", 8))
+            cs_obj = xobj.get("/ColorSpace")
+            is_gray_cs = cs_obj == Name.DeviceGray or (
+                isinstance(cs_obj, pikepdf.Array) and len(cs_obj) >= 2 and cs_obj[1] == Name.DeviceGray
+            )
+            if bpc == 1 and scale == 1.0 and (is_gray_cs or cs_obj is None):
+                return rgb_out.convert("L").point(lambda p: 255 if p >= 128 else 0, mode="1")
+            return rgb_out
+        except Exception:
+            return None
+
+    def _decode_image_xobject_pil(
+        self, xobj: pikepdf.Stream, owner_resources: Optional[pikepdf.Dictionary] = None, _depth: int = 0
+    ) -> Optional[Image.Image]:
+        """Decode Image XObject to PIL.Image safely, routing JBIG2/CCITT EOB=false/JPX SMaskInData & decode errors to PDFium."""
+        if _depth > 2 or not isinstance(xobj, pikepdf.Stream):
+            return None
+
+        use_pdfium = self._needs_pdfium_decode(xobj)
+        smask_obj = xobj.get("/SMask")
+        if not use_pdfium and isinstance(smask_obj, pikepdf.Stream) and self._needs_pdfium_decode(smask_obj):
+            use_pdfium = True
+
+        if not use_pdfium:
+            try:
+                return PdfImage(xobj).as_pil_image()
+            except Exception:
+                pass
+
+        base_pil = self._decode_xobject_via_pdfium(xobj, owner_resources)
+        if base_pil is None:
+            return None
+
+        if isinstance(smask_obj, pikepdf.Stream):
+            sm_pil = self._decode_image_xobject_pil(smask_obj, owner_resources, _depth=_depth + 1)
+            if sm_pil is not None:
+                sm_l = sm_pil.convert("L")
+                if sm_l.size != base_pil.size:
+                    sm_l = sm_l.resize(base_pil.size, Image.Resampling.BILINEAR)
+                rgba = base_pil.convert("RGBA")
+                rgba.putalpha(sm_l)
+                return rgba
+        return base_pil
 
     def convert(
         self,
@@ -405,6 +1083,7 @@ class DarkModeConverter:
                 if total_pages == 0:
                     raise ValueError("Input PDF contains 0 pages.")
                 stats["pages"] = total_pages
+                self._ocg_info = self._build_ocg_context(pdf)
 
                 if self.watermarks == "dim" and self.mode != "raster":
                     if progress_callback is not None:
@@ -458,8 +1137,21 @@ class DarkModeConverter:
                             self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx, analysis)
                             stats["raster_pages"] += 1
                             if page_plan and page_plan.links:
+                                r_links = (
+                                    [
+                                        replace(
+                                            lt,
+                                            rect=_to_visual_bbox(lt.rect, analysis.crop, analysis.rotate),
+                                            dest_top=None if lt.dest_page_idx == page_idx else lt.dest_top,
+                                            dest_fit=True if lt.dest_page_idx == page_idx else lt.dest_fit,
+                                        )
+                                        for lt in page_plan.links
+                                    ]
+                                    if analysis.rotate != 0
+                                    else page_plan.links
+                                )
                                 stats["links_added"] += inject_page_links(
-                                    pdf, page, page_plan.links, is_raster_rotated=(analysis.rotate != 0)
+                                    pdf, page, r_links, is_raster_rotated=False
                                 )
                     else:
                         if analysis.is_already_dark:
@@ -470,11 +1162,30 @@ class DarkModeConverter:
                             self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx, analysis)
                             stats["raster_pages"] += 1
                             if page_plan and page_plan.links:
+                                r_links = (
+                                    [
+                                        replace(
+                                            lt,
+                                            rect=_to_visual_bbox(lt.rect, analysis.crop, analysis.rotate),
+                                            dest_top=None if lt.dest_page_idx == page_idx else lt.dest_top,
+                                            dest_fit=True if lt.dest_page_idx == page_idx else lt.dest_fit,
+                                        )
+                                        for lt in page_plan.links
+                                    ]
+                                    if analysis.rotate != 0
+                                    else page_plan.links
+                                )
                                 stats["links_added"] += inject_page_links(
-                                    pdf, page, page_plan.links, is_raster_rotated=(analysis.rotate != 0)
+                                    pdf, page, r_links, is_raster_rotated=False
                                 )
                         else:
-                            self._convert_vector_page(pdf, page, page_idx, page_plan)
+                            self._convert_vector_page(
+                                pdf,
+                                page,
+                                page_idx,
+                                page_plan,
+                                dark_fg_bbox_keys=analysis.dark_fg_bbox_keys,
+                            )
                             stats["vector_pages"] += 1
                             if page_plan:
                                 if page_plan.apply_visual and (
@@ -488,6 +1199,17 @@ class DarkModeConverter:
 
                     if progress_callback is not None:
                         progress_callback(ProgressUpdate("Converting", page_idx + 1, total_pages))
+
+                acro = pdf.Root.get("/AcroForm")
+                if isinstance(acro, pikepdf.Dictionary) and "/DA" in acro:
+                    try:
+                        new_acro_da = self._adapt_da_bytes(
+                            pdf, bytes(acro["/DA"]), self.theme.bg, 1.0
+                        )
+                        if new_acro_da is not None:
+                            acro[Name.DA] = pikepdf.String(new_acro_da)
+                    except Exception:
+                        pass
 
                 if enhance_plan.apply_outlines and enhance_plan.outline_items:
                     stats["outlines_added"] = apply_outlines_to_pdf(pdf, enhance_plan.outline_items)
@@ -558,11 +1280,13 @@ class DarkModeConverter:
                             central_large_objs.add(og)
                         if "/SMask" in xobj and og not in low_alpha_objs:
                             try:
-                                sm_pil = PdfImage(xobj["/SMask"]).as_pil_image().convert("L")
-                                arr = np.asarray(sm_pil, dtype=np.float32) / 255.0
-                                nz = arr[arr > 0.02]
-                                if nz.size > 0 and float(np.mean(nz)) <= 0.35:
-                                    low_alpha_objs.add(og)
+                                sm_raw = self._decode_image_xobject_pil(xobj["/SMask"], res)
+                                if sm_raw is not None:
+                                    sm_pil = sm_raw.convert("L")
+                                    arr = np.asarray(sm_pil, dtype=np.float32) / 255.0
+                                    nz = arr[arr > 0.02]
+                                    if nz.size > 0 and float(np.mean(nz)) <= 0.35:
+                                        low_alpha_objs.add(og)
                             except Exception:
                                 pass
                     elif sub == Name.Form and xobj.objgen not in visited:
@@ -591,51 +1315,123 @@ class DarkModeConverter:
                 if len(pages_set) >= max(3, int(math.ceil(0.5 * num_pages))) and og in central_large_objs:
                     self._watermark_objgens.add(og)
 
+    @staticmethod
+    def _eval_shading_at_t(fn_obj: Any, t: float, cs: ColorSpec) -> Optional[RGB]:
+        """Evaluate a ShadingType 2/3 /Function (scalar, Type 0/2/3/4, or Array) at parameter t."""
+        if isinstance(fn_obj, pikepdf.Array):
+            comps: List[float] = []
+            for f in fn_obj:
+                res = _eval_pdf_function(f, [t])
+                if not res:
+                    return None
+                comps.append(res[0])
+            return _eval_color_operands(cs, comps)
+        vals = _eval_pdf_function(fn_obj, [t])
+        if vals is None:
+            return None
+        return _eval_color_operands(cs, vals)
+
     def _is_simple_2stop_shading(self, sh_obj: Any, resources: Optional[pikepdf.Dictionary]) -> bool:
-        """Return True iff sh_obj is a simple ShadingType 2/3 with a single FunctionType 2 in supported CS."""
+        """Return True iff sh_obj is a ShadingType 2/3 gradient in a supported colorspace & evaluable function."""
         if not isinstance(sh_obj, pikepdf.Dictionary):
             return False
         stype = int(sh_obj.get("/ShadingType", 0))
         if stype not in (2, 3):
             return False
         cs = _resolve_colorspace(sh_obj.get("/ColorSpace", Name.DeviceRGB), resources)
-        if cs.kind not in ("DeviceRGB", "DeviceGray", "DeviceCMYK"):
+        if cs.kind not in ("DeviceRGB", "DeviceGray", "DeviceCMYK", "CalGray", "Lab", "Separation", "DeviceN"):
             return False
         fn = sh_obj.get("/Function")
-        if not isinstance(fn, pikepdf.Dictionary) or int(fn.get("/FunctionType", 0)) != 2:
+        if fn is None:
             return False
-        if float(fn.get("/N", 1.0)) != 1.0:
-            return False
-        dom = [float(x) for x in fn.get("/Domain", [0.0, 1.0])]
-        return len(dom) >= 2 and dom[0] == 0.0 and dom[1] == 1.0
+        dom = [float(x) for x in sh_obj.get("/Domain", [0.0, 1.0])]
+        d0 = dom[0] if len(dom) >= 2 else 0.0
+        d1 = dom[1] if len(dom) >= 2 else 1.0
+        return (
+            self._eval_shading_at_t(fn, d0, cs) is not None
+            and self._eval_shading_at_t(fn, d1, cs) is not None
+        )
 
     def _adapt_simple_shading(
         self, pdf: pikepdf.Pdf, sh_obj: pikepdf.Dictionary, resources: Optional[pikepdf.Dictionary]
     ) -> Tuple[pikepdf.Dictionary, RGB, float]:
-        """Clone a 2-stop Shading dictionary, map stops into theme dark surfaces, and convert to DeviceRGB."""
+        """Clone a ShadingType 2/3 dictionary, map stops into theme dark surfaces, and convert to DeviceRGB."""
         og = sh_obj.objgen
         if og in self._shading_cache:
             return self._shading_cache[og]
 
         cs = _resolve_colorspace(sh_obj.get("/ColorSpace", Name.DeviceRGB), resources)
         fn = sh_obj["/Function"]
-        c0_raw = [float(x) for x in fn.get("/C0", [0.0] * cs.n_comp)]
-        c1_raw = [float(x) for x in fn.get("/C1", [1.0] * cs.n_comp)]
-        rgb0 = _eval_color_operands(cs, c0_raw) or (0.0, 0.0, 0.0)
-        rgb1 = _eval_color_operands(cs, c1_raw) or (1.0, 1.0, 1.0)
+        sh_dom = [float(x) for x in sh_obj.get("/Domain", [0.0, 1.0])]
+        sd0 = sh_dom[0] if len(sh_dom) >= 2 else 0.0
+        sd1 = sh_dom[1] if len(sh_dom) >= 2 else 1.0
 
-        m0 = map_color(rgb0, "surface", self.theme)
-        m1 = map_color(rgb1, "surface", self.theme)
+        is_exact_2stop = (
+            isinstance(fn, pikepdf.Dictionary)
+            and int(fn.get("/FunctionType", 0)) == 2
+            and float(fn.get("/N", 1.0)) == 1.0
+            and [float(x) for x in fn.get("/Domain", [0.0, 1.0])][:2] == [0.0, 1.0]
+            and sd0 == 0.0
+            and sd1 == 1.0
+        )
 
-        fn_copy = copy.copy(fn)
-        fn_copy[Name.C0] = pikepdf.Array([_fmt(m0[0]), _fmt(m0[1]), _fmt(m0[2])])
-        fn_copy[Name.C1] = pikepdf.Array([_fmt(m1[0]), _fmt(m1[1]), _fmt(m1[2])])
-        if "/Range" in fn_copy:
-            fn_copy[Name.Range] = pikepdf.Array([0, 1, 0, 1, 0, 1])
+        if is_exact_2stop:
+            c0_raw = [float(x) for x in fn.get("/C0", [0.0] * cs.n_comp)]
+            c1_raw = [float(x) for x in fn.get("/C1", [1.0] * cs.n_comp)]
+            rgb0 = _eval_color_operands(cs, c0_raw) or (0.0, 0.0, 0.0)
+            rgb1 = _eval_color_operands(cs, c1_raw) or (1.0, 1.0, 1.0)
+            m0 = map_color(rgb0, "surface", self.theme)
+            m1 = map_color(rgb1, "surface", self.theme)
+            fn_copy = copy.copy(fn)
+            fn_copy[Name.C0] = pikepdf.Array([_fmt(m0[0]), _fmt(m0[1]), _fmt(m0[2])])
+            fn_copy[Name.C1] = pikepdf.Array([_fmt(m1[0]), _fmt(m1[1]), _fmt(m1[2])])
+            if "/Range" in fn_copy:
+                fn_copy[Name.Range] = pikepdf.Array([0, 1, 0, 1, 0, 1])
+            avg_mapped = (0.5 * (m0[0] + m1[0]), 0.5 * (m0[1] + m1[1]), 0.5 * (m0[2] + m1[2]))
+            avg_orig_Y = 0.5 * (wcag_luminance(rgb0) + wcag_luminance(rgb1))
+            new_fn_obj = fn_copy
+        else:
+            n_seg = 16
+            orig_samples: List[RGB] = []
+            mapped_samples: List[RGB] = []
+            ts: List[float] = []
+            for k in range(n_seg + 1):
+                tk = sd0 + (sd1 - sd0) * (float(k) / float(n_seg))
+                ts.append(tk)
+                rgb_k = self._eval_shading_at_t(fn, tk, cs) or (1.0, 1.0, 1.0)
+                orig_samples.append(rgb_k)
+                mapped_samples.append(map_color(rgb_k, "surface", self.theme))
+
+            sub_fns: List[pikepdf.Object] = []
+            encode_vals: List[float] = []
+            for k in range(n_seg):
+                mk0, mk1 = mapped_samples[k], mapped_samples[k + 1]
+                sub_fns.append(
+                    pdf.make_indirect(
+                        pikepdf.Dictionary(
+                            FunctionType=2,
+                            Domain=pikepdf.Array([0, 1]),
+                            C0=pikepdf.Array([_fmt(mk0[0]), _fmt(mk0[1]), _fmt(mk0[2])]),
+                            C1=pikepdf.Array([_fmt(mk1[0]), _fmt(mk1[1]), _fmt(mk1[2])]),
+                            N=1.0,
+                        )
+                    )
+                )
+                encode_vals.extend([0.0, 1.0])
+
+            new_fn_obj = pikepdf.Dictionary(
+                FunctionType=3,
+                Domain=pikepdf.Array([_fmt(sd0), _fmt(sd1)]),
+                Functions=pikepdf.Array(sub_fns),
+                Bounds=pikepdf.Array([_fmt(t_b) for t_b in ts[1:-1]]),
+                Encode=pikepdf.Array(encode_vals),
+            )
+            avg_mapped = tuple(sum(m[c] for m in mapped_samples) / float(len(mapped_samples)) for c in range(3))  # type: ignore
+            avg_orig_Y = sum(wcag_luminance(o) for o in orig_samples) / float(len(orig_samples))
 
         sh_copy = copy.copy(sh_obj)
         sh_copy[Name.ColorSpace] = Name.DeviceRGB
-        sh_copy[Name.Function] = pdf.make_indirect(fn_copy)
+        sh_copy[Name.Function] = pdf.make_indirect(new_fn_obj)
 
         if "/Background" in sh_copy:
             bg_raw = [float(x) for x in sh_copy["/Background"]]
@@ -644,8 +1440,6 @@ class DarkModeConverter:
             sh_copy[Name.Background] = pikepdf.Array([_fmt(m_bg[0]), _fmt(m_bg[1]), _fmt(m_bg[2])])
 
         sh_ind = pdf.make_indirect(sh_copy)
-        avg_mapped = (0.5 * (m0[0] + m1[0]), 0.5 * (m0[1] + m1[1]), 0.5 * (m0[2] + m1[2]))
-        avg_orig_Y = 0.5 * (wcag_luminance(rgb0) + wcag_luminance(rgb1))
         self._shading_cache[og] = (sh_ind, avg_mapped, avg_orig_Y)
         return sh_ind, avg_mapped, avg_orig_Y
 
@@ -700,25 +1494,49 @@ class DarkModeConverter:
                     if rect and len(rect) >= 4:
                         existing_link_rects.append(_norm_box(rect))
 
-        # Check Type 3 fonts: uncolored d1 is safe; d0 with internal colors routes to raster fallback
-        fonts = page_res.get("/Font") if page_res else None
-        if isinstance(fonts, pikepdf.Dictionary):
-            for fobj in fonts.values():
-                if isinstance(fobj, pikepdf.Dictionary) and fobj.get("/Subtype") == Name.Type3:
+        # Check Type 3 fonts: uncolored d1 is safe; d0 or inline images route to raster fallback.
+        checked_font_dicts: set = set()
+
+        def check_type3_in_res(res_d: Optional[pikepdf.Dictionary]) -> None:
+            nonlocal has_complex
+            if has_complex or not isinstance(res_d, pikepdf.Dictionary):
+                return
+            fonts_d = res_d.get("/Font")
+            if not isinstance(fonts_d, pikepdf.Dictionary):
+                return
+            for fobj in fonts_d.values():
+                if not isinstance(fobj, pikepdf.Dictionary):
+                    continue
+                if fobj.is_indirect:
+                    if fobj.objgen in checked_font_dicts:
+                        continue
+                    checked_font_dicts.add(fobj.objgen)
+                if fobj.get("/Subtype") == Name.Type3:
                     charprocs = fobj.get("/CharProcs")
                     if isinstance(charprocs, pikepdf.Dictionary):
                         for cp in charprocs.values():
                             if isinstance(cp, pikepdf.Stream):
                                 try:
                                     for cinst in pikepdf.parse_content_stream(cp):
-                                        if isinstance(cinst, ContentStreamInlineImage):
+                                        if isinstance(cinst, ContentStreamInlineImage) or str(cinst.operator) == "d0":
                                             has_complex = True
-                                            break
-                                        if str(cinst.operator) == "d0":
-                                            has_complex = True
-                                            break
+                                            return
                                 except Exception:
                                     pass
+
+        check_type3_in_res(page_res)
+
+        fg_candidates: List[Tuple[int, BBox]] = []
+        interior_events: List[Tuple[int, BBox]] = []
+        photo_records: List[List[Any]] = []  # [xobj, owner_res, bbox, is_aligned, has_mask, occluded]
+        seq_id = 0
+
+        def _record_draw_overlap(d_bbox: BBox) -> None:
+            for rec in photo_records:
+                if not rec[5]:
+                    pb = rec[2]
+                    if not (d_bbox[2] <= pb[0] or pb[2] <= d_bbox[0] or d_bbox[3] <= pb[1] or pb[3] <= d_bbox[1]):
+                        rec[5] = True
 
         def walk(
             insts: List[Any],
@@ -727,25 +1545,39 @@ class DarkModeConverter:
             init_ctm: Matrix,
             init_clip: BBox,
             visited: set,
+            init_oc_off: bool = False,
         ) -> None:
             nonlocal visible_text_ops, total_path_ops, has_complex
             nonlocal last_fullpage_fill_dark, fullpage_fills_seen, max_img_cov, large_img_dark
-            nonlocal has_styled_card_surface
+            nonlocal has_styled_card_surface, seq_id
 
             xobjs = (res.get("/XObject") if res else None) or (parent_res.get("/XObject") if parent_res else None)
             sh_map = (res.get("/Shading") if res else None) or (parent_res.get("/Shading") if parent_res else None)
             pat_map = (res.get("/Pattern") if res else None) or (parent_res.get("/Pattern") if parent_res else None)
+            props_map = (res.get("/Properties") if res else None) or (parent_res.get("/Properties") if parent_res else None)
+
             ctm_stack: List[Matrix] = []
             clip_stack: List[BBox] = []
             fill_stack: List[Optional[RGB]] = []
+            stroke_stack: List[Optional[RGB]] = []
             cs_stack: List[ColorSpec] = []
+            scs_stack: List[ColorSpec] = []
             lw_stack: List[float] = []
+            tr_stack: List[int] = []
+            tl_stack: List[float] = []
+            mc_stack: List[bool] = []
+
             ctm = init_ctm
             clip_bbox = init_clip
             fill_cs = ColorSpec("DeviceGray", 1)
+            stroke_cs = ColorSpec("DeviceGray", 1)
             raw_fill: Optional[RGB] = (0.0, 0.0, 0.0)
+            raw_stroke: Optional[RGB] = (0.0, 0.0, 0.0)
             line_width = 1.0
             tr = 0
+            tl = 0.0
+            tm: Matrix = IDENTITY
+            tlm: Matrix = IDENTITY
             in_text = False
             pts: List[Tuple[float, float]] = []
             segs: List[Segment] = []
@@ -768,37 +1600,72 @@ class DarkModeConverter:
                     continue
                 op = str(inst.operator)
                 args = inst.operands
+                cur_oc_off = mc_stack[-1] if mc_stack else init_oc_off
 
-                if op == "q":
+                if op == "BMC":
+                    mc_stack.append(cur_oc_off)
+                elif op == "BDC":
+                    hidden_oc = False
+                    if len(args) >= 2 and args[0] == Name.OC:
+                        oc_dict = args[1] if isinstance(args[1], pikepdf.Dictionary) else (
+                            props_map.get(args[1]) if props_map and isinstance(args[1], pikepdf.Name) else None
+                        )
+                        if oc_dict is not None:
+                            hidden_oc = self._is_oc_hidden(oc_dict)
+                    mc_stack.append(cur_oc_off or hidden_oc)
+                elif op == "EMC":
+                    if mc_stack:
+                        mc_stack.pop()
+                elif op == "q":
                     ctm_stack.append(ctm)
                     clip_stack.append(clip_bbox)
                     fill_stack.append(raw_fill)
+                    stroke_stack.append(raw_stroke)
                     cs_stack.append(fill_cs)
+                    scs_stack.append(stroke_cs)
                     lw_stack.append(line_width)
+                    tr_stack.append(tr)
+                    tl_stack.append(tl)
                 elif op == "Q" and ctm_stack:
                     ctm = ctm_stack.pop()
                     clip_bbox = clip_stack.pop()
                     raw_fill = fill_stack.pop()
+                    raw_stroke = stroke_stack.pop()
                     fill_cs = cs_stack.pop()
+                    stroke_cs = scs_stack.pop()
                     line_width = lw_stack.pop()
+                    tr = tr_stack.pop()
+                    tl = tl_stack.pop()
                 elif op == "cm" and len(args) == 6:
                     ctm = _mat_mul(tuple(float(v) for v in args), ctm)  # type: ignore
                 elif op == "w" and args:
                     line_width = float(args[0])
                 elif op == "cs" and args:
-                    fill_cs = _resolve_colorspace(args[0], res)
+                    fill_cs = _resolve_colorspace(args[0], res or parent_res)
+                elif op == "CS" and args:
+                    stroke_cs = _resolve_colorspace(args[0], res or parent_res)
                 elif op == "g" and args:
                     fill_cs = ColorSpec("DeviceGray", 1)
                     raw_fill = _eval_color_operands(fill_cs, args)
+                elif op == "G" and args:
+                    stroke_cs = ColorSpec("DeviceGray", 1)
+                    raw_stroke = _eval_color_operands(stroke_cs, args)
                 elif op == "rg" and len(args) >= 3:
                     fill_cs = ColorSpec("DeviceRGB", 3)
                     raw_fill = _eval_color_operands(fill_cs, args)
+                elif op == "RG" and len(args) >= 3:
+                    stroke_cs = ColorSpec("DeviceRGB", 3)
+                    raw_stroke = _eval_color_operands(stroke_cs, args)
                 elif op == "k" and len(args) >= 4:
                     fill_cs = ColorSpec("DeviceCMYK", 4)
                     raw_fill = _eval_color_operands(fill_cs, args)
+                elif op == "K" and len(args) >= 4:
+                    stroke_cs = ColorSpec("DeviceCMYK", 4)
+                    raw_stroke = _eval_color_operands(stroke_cs, args)
                 elif op in ("sc", "scn"):
                     if fill_cs.kind == "Pattern":
-                        if not (
+                        raw_fill = None
+                        if not cur_oc_off and not (
                             args
                             and isinstance(args[-1], pikepdf.Name)
                             and pat_map
@@ -808,18 +1675,72 @@ class DarkModeConverter:
                             has_complex = True
                     else:
                         raw_fill = _eval_color_operands(fill_cs, args)
+                elif op in ("SC", "SCN"):
+                    if stroke_cs.kind == "Pattern":
+                        raw_stroke = None
+                        if not cur_oc_off and not (
+                            args
+                            and isinstance(args[-1], pikepdf.Name)
+                            and pat_map
+                            and args[-1] in pat_map
+                            and self._is_simple_pattern2(pat_map[args[-1]], res or parent_res)
+                        ):
+                            has_complex = True
+                    else:
+                        raw_stroke = _eval_color_operands(stroke_cs, args)
                 elif op == "sh":
-                    if not (args and sh_map and args[0] in sh_map and self._is_simple_2stop_shading(sh_map[args[0]], res)):
+                    if not cur_oc_off and not (args and sh_map and args[0] in sh_map and self._is_simple_2stop_shading(sh_map[args[0]], res or parent_res)):
                         has_complex = True
                 elif op == "BT":
                     in_text = True
+                    tm = IDENTITY
+                    tlm = IDENTITY
                 elif op == "ET":
                     in_text = False
                 elif op == "Tr" and args:
                     tr = int(args[0])
+                elif op == "TL" and args:
+                    tl = float(args[0])
+                elif op == "Tm" and len(args) == 6:
+                    m = tuple(float(v) for v in args)
+                    tm = m  # type: ignore
+                    tlm = m  # type: ignore
+                elif op in ("Td", "TD") and len(args) >= 2:
+                    tx, ty = float(args[0]), float(args[1])
+                    if op == "TD":
+                        tl = -ty
+                    tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, ty), tlm)
+                    tm = tlm
+                elif op == "T*":
+                    tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
+                    tm = tlm
                 elif op in ("Tj", "TJ", "'", '"'):
-                    if tr != 3:
+                    if op in ("'", '"'):
+                        tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
+                        tm = tlm
+                    if not cur_oc_off and tr != 3:
                         visible_text_ops += 1
+                        seq_id += 1
+                        t_ctm = _mat_mul(tm, ctm)
+                        ax, ay = _xf_pt(0.0, 0.0, t_ctm)
+                        fs = max(4.0, 0.5 * (math.hypot(t_ctm[0], t_ctm[1]) + math.hypot(t_ctm[2], t_ctm[3])))
+                        n_chars = 1
+                        if args:
+                            if op == "TJ" and isinstance(args[0], pikepdf.Array):
+                                n_chars = max(1, sum(len(bytes(el)) for el in args[0] if isinstance(el, pikepdf.String)))
+                            elif isinstance(args[-1], pikepdf.String):
+                                n_chars = max(1, len(bytes(args[-1])))
+                        ux = math.hypot(t_ctm[0], t_ctm[1])
+                        dx = (t_ctm[0] / ux if ux > 1e-6 else 1.0) * max(fs * 0.6, n_chars * 0.65 * fs)
+                        dy = (t_ctm[1] / ux if ux > 1e-6 else 0.0) * max(fs * 0.6, n_chars * 0.65 * fs)
+                        tb = (
+                            min(ax, ax + dx) - 2.0,
+                            min(ay, ay + dy) - 0.35 * fs,
+                            max(ax, ax + dx) + 2.0,
+                            max(ay, ay + dy) + fs,
+                        )
+                        interior_events.append((seq_id, tb))
+                        _record_draw_overlap(tb)
                 elif op == "m" and len(args) >= 2:
                     cur_pt = (float(args[0]), float(args[1]))
                     subpath_start = cur_pt
@@ -864,12 +1785,18 @@ class DarkModeConverter:
                         clip_bbox = _intersect_bbox(clip_bbox, _xf_bbox(pts, ctm))
                     reset_path()
                 elif op in ("f", "F", "f*", "S", "s", "B", "B*", "b", "b*"):
+                    if cur_oc_off:
+                        if pending_clip and pts:
+                            clip_bbox = _intersect_bbox(clip_bbox, _xf_bbox(pts, ctm))
+                        reset_path()
+                        continue
                     total_path_ops += 1
                     if op in ("s", "b", "b*") and cur_pt != subpath_start:
                         segs.append((cur_pt, subpath_start))
                     if pending_clip and pts:
                         clip_bbox = _intersect_bbox(clip_bbox, _xf_bbox(pts, ctm))
                     if pts:
+                        seq_id += 1
                         raw_bbox = _xf_bbox(pts, ctm)
                         bbox = _intersect_bbox(raw_bbox, clip_bbox)
                         pw = bbox[2] - bbox[0]
@@ -881,6 +1808,19 @@ class DarkModeConverter:
                         if fullpage_fills_seen < 15 and does_fill and area >= 0.70 * crop_area and raw_fill is not None:
                             fullpage_fills_seen += 1
                             last_fullpage_fill_dark = wcag_luminance(raw_fill) < 0.08
+
+                        if does_fill and raw_fill is not None:
+                            orig_y_f = wcag_luminance(raw_fill)
+                            if not (area >= 0.65 * crop_area and orig_y_f > 0.80):
+                                _record_draw_overlap(bbox)
+                            if orig_y_f >= 0.45:
+                                interior_events.append((seq_id, bbox))
+                            elif (
+                                orig_y_f < 0.12
+                                and area < 0.05 * crop_area
+                                and ((area >= 400.0) or ((not has_curves) and min(pw, ph) >= 6.0 and area >= 120.0) or (has_curves and area >= 120.0))
+                            ):
+                                fg_candidates.append((seq_id, bbox))
 
                         if self.enhance != "off":
                             is_thin_ortho = (
@@ -914,14 +1854,18 @@ class DarkModeConverter:
                                     elif (not is_thin_ortho) and (not is_vector_glyph_run) and area >= 4.0:
                                         existing_obstacle_bboxes.append(bbox)
 
-                            if does_stroke:
-                                ctm_scale = 0.5 * (math.hypot(ctm[0], ctm[1]) + math.hypot(ctm[2], ctm[3]))
-                                page_lw = line_width * ctm_scale
-                                pad_lw = max(0.5, 0.5 * page_lw)
-                                stroke_box = _intersect_bbox(
-                                    (raw_bbox[0] - pad_lw, raw_bbox[1] - pad_lw, raw_bbox[2] + pad_lw, raw_bbox[3] + pad_lw),
-                                    clip_bbox,
-                                )
+                        if does_stroke:
+                            ctm_scale = 0.5 * (math.hypot(ctm[0], ctm[1]) + math.hypot(ctm[2], ctm[3]))
+                            page_lw = line_width * ctm_scale
+                            pad_lw = max(0.5, 0.5 * page_lw)
+                            stroke_box = _intersect_bbox(
+                                (raw_bbox[0] - pad_lw, raw_bbox[1] - pad_lw, raw_bbox[2] + pad_lw, raw_bbox[3] + pad_lw),
+                                clip_bbox,
+                            )
+                            _record_draw_overlap(stroke_box)
+                            if raw_stroke is not None and wcag_luminance(raw_stroke) >= 0.45:
+                                interior_events.append((seq_id, stroke_box))
+                            if self.enhance != "off":
                                 s_pw = stroke_box[2] - stroke_box[0]
                                 s_ph = stroke_box[3] - stroke_box[1]
                                 all_hv = bool(segs) and all(
@@ -948,20 +1892,48 @@ class DarkModeConverter:
                 elif op == "Do" and args and xobjs and args[0] in xobjs:
                     xobj = xobjs[args[0]]
                     sub = xobj.get("/Subtype")
+                    obj_oc_hidden = cur_oc_off or ("/OC" in xobj and self._is_oc_hidden(xobj["/OC"]))
+                    if obj_oc_hidden:
+                        continue
                     if sub == Name.Image:
-                        bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], ctm), clip_bbox)
+                        raw_ibbox = _xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], ctm)
+                        bbox = _intersect_bbox(raw_ibbox, clip_bbox)
+                        seq_id += 1
+                        interior_events.append((seq_id, bbox))
+                        _record_draw_overlap(bbox)
                         cov = _bbox_area(bbox) / crop_area
                         max_img_cov = max(max_img_cov, cov)
+                        is_aligned = (
+                            (abs(ctm[1]) <= 1e-3 and abs(ctm[2]) <= 1e-3)
+                            or (abs(ctm[0]) <= 1e-3 and abs(ctm[3]) <= 1e-3)
+                        )
+                        is_clipped = (
+                            raw_ibbox[0] < clip_bbox[0] - 1.0
+                            or raw_ibbox[1] < clip_bbox[1] - 1.0
+                            or raw_ibbox[2] > clip_bbox[2] + 1.0
+                            or raw_ibbox[3] > clip_bbox[3] + 1.0
+                        )
+                        has_mask = (
+                            "/SMask" in xobj
+                            or "/Mask" in xobj
+                            or bool(xobj.get("/ImageMask", False))
+                            or int(xobj.get("/SMaskInData", 0)) > 0
+                            or is_clipped
+                        )
+                        if xobj.objgen not in self._watermark_objgens and cov < 0.70 and _bbox_area(bbox) > 4.0:
+                            photo_records.append([xobj, res or parent_res, bbox, is_aligned, has_mask, False])
                         if xobj.objgen not in self._watermark_objgens:
                             if self.enhance != "off" and cov < 0.70 and _bbox_area(bbox) > 4.0:
                                 existing_obstacle_bboxes.append(bbox)
                             if cov >= 0.70:
-                                try:
-                                    kind, _ = classify_pil_image(PdfImage(xobj).as_pil_image())
-                                    if kind == "already_dark":
-                                        large_img_dark = True
-                                except Exception:
-                                    pass
+                                pil_chk = self._decode_image_xobject_pil(xobj, res or parent_res)
+                                if pil_chk is not None:
+                                    try:
+                                        kind, _ = classify_pil_image(pil_chk)
+                                        if kind == "already_dark":
+                                            large_img_dark = True
+                                    except Exception:
+                                        pass
                     elif sub == Name.Form and xobj.objgen not in visited:
                         visited.add(xobj.objgen)
                         try:
@@ -971,16 +1943,37 @@ class DarkModeConverter:
                             f_pts = [(fb[0], fb[1]), (fb[2], fb[1]), (fb[2], fb[3]), (fb[0], fb[3])]
                             form_clip = _intersect_bbox(_xf_bbox(f_pts, eff_ctm), clip_bbox)
                             f_res = xobj.get("/Resources") or res
-                            walk(pikepdf.parse_content_stream(xobj), f_res, res or parent_res, eff_ctm, form_clip, visited)
+                            check_type3_in_res(f_res)
+                            walk(
+                                pikepdf.parse_content_stream(xobj),
+                                f_res,
+                                res or parent_res,
+                                eff_ctm,
+                                form_clip,
+                                visited,
+                                init_oc_off=obj_oc_hidden,
+                            )
                         except Exception:
                             pass
                         visited.discard(xobj.objgen)
 
         try:
             top_insts = pikepdf.parse_content_stream(page)
-            walk(top_insts, page_res, page_res, IDENTITY, crop, set())
+            walk(top_insts, page_res, page_res, IDENTITY, crop, set(), init_oc_off=False)
         except Exception:
             return PageAnalysis(False, True, 0, 0, 0.0, crop=crop, rotate=page_rot)
+
+        dark_fg_keys: set = set()
+        for c_seq, c_box in fg_candidates:
+            has_interior = False
+            for e_seq, e_box in interior_events:
+                if e_seq > c_seq and not (
+                    e_box[2] <= c_box[0] or c_box[2] <= e_box[0] or e_box[3] <= c_box[1] or c_box[3] <= e_box[1]
+                ):
+                    has_interior = True
+                    break
+            if not has_interior:
+                dark_fg_keys.add((round(c_box[0], 1), round(c_box[1], 1), round(c_box[2], 1), round(c_box[3], 1)))
 
         is_dark = last_fullpage_fill_dark or (large_img_dark and visible_text_ops == 0)
         return PageAnalysis(
@@ -995,6 +1988,8 @@ class DarkModeConverter:
             existing_rule_bboxes=existing_rule_bboxes,
             existing_obstacle_bboxes=existing_obstacle_bboxes,
             existing_link_rects=existing_link_rects,
+            dark_fg_bbox_keys=dark_fg_keys,
+            photo_placements=[tuple(rec) for rec in photo_records],  # type: ignore
         )
 
     def _convert_page_via_raster(
@@ -1007,8 +2002,8 @@ class DarkModeConverter:
     ) -> None:
         """Render a complex/raster-mode page in-process via pypdfium2 and embed cleanly in pikepdf."""
         crop, union_box = _get_page_boxes(page)
-        w_pt = max(1.0, crop[2] - crop[0])
-        h_pt = max(1.0, crop[3] - crop[1])
+        page_rot = int(page.get("/Rotate", 0)) % 360
+        vis_w, vis_h = _visual_dims(crop, page_rot)
 
         f_page = pdfium_doc[page_idx]
         bitmap = f_page.render(scale=self.raster_dpi / 72.0)
@@ -1022,6 +2017,30 @@ class DarkModeConverter:
             and analysis.total_path_ops <= 20
         )
         pil_out = adapt_scan_or_diagram_pil(pil_in, self.theme, is_scan_like=True, enhance_scan=is_true_scan)
+        if pil_out.mode != "RGB":
+            pil_out = pil_out.convert("RGB")
+
+        if analysis is not None and analysis.photo_placements:
+            H, W = pil_out.height, pil_out.width
+            in_rgb = pil_in.convert("RGB") if pil_in.mode != "RGB" else pil_in
+            for xobj, owner_res, raw_bbox, is_aligned, has_mask, occluded in analysis.photo_placements:
+                if (not is_aligned) or has_mask or occluded or (xobj.objgen in self._watermark_objgens):
+                    continue
+                vbbox = _to_visual_bbox(raw_bbox, crop, page_rot)
+                px0 = max(0, int(round(vbbox[0] * W / vis_w)))
+                px1 = min(W, int(round(vbbox[2] * W / vis_w)))
+                py0 = max(0, int(round((vis_h - vbbox[3]) * H / vis_h)))
+                py1 = min(H, int(round((vis_h - vbbox[1]) * H / vis_h)))
+                if px1 - px0 < 16 or py1 - py0 < 16:
+                    continue
+                x_pil = self._decode_image_xobject_pil(xobj, owner_res)
+                if x_pil is not None:
+                    try:
+                        if classify_pil_image(x_pil)[0] == "photo":
+                            crop_photo = adapt_photo_pil(in_rgb.crop((px0, py0, px1, py1)), max_luma=0.90).convert("RGB")
+                            pil_out.paste(crop_photo, (px0, py0))
+                    except Exception:
+                        pass
 
         img_xobj = make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=True, jpeg_quality=90)
         res = _clone_resource_dict(_effective_resources(page))
@@ -1030,16 +2049,65 @@ class DarkModeConverter:
         res["/XObject"][Name("/DarkPageImg")] = pdf.make_indirect(img_xobj)
         page[Name.Resources] = res
 
-        # pypdfium2 already applies page /Rotate & /CropBox; reset /Rotate and paint bg over union_box
-        page[Name.Rotate] = 0
+        # pypdfium2 already applies page /Rotate & /CropBox. When page_rot != 0, normalize boxes to visual dims
+        # and transform existing /Annots so portrait/landscape aspect ratios & link coordinates match.
         bg = self.theme.bg
-        uw = union_box[2] - union_box[0]
-        uh = union_box[3] - union_box[1]
-        stream_bytes = (
-            f"q {_fmt(bg[0])} {_fmt(bg[1])} {_fmt(bg[2])} rg "
-            f"{_fmt(union_box[0])} {_fmt(union_box[1])} {_fmt(uw)} {_fmt(uh)} re f Q\n"
-            f"q {_fmt(w_pt)} 0 0 {_fmt(h_pt)} {_fmt(crop[0])} {_fmt(crop[1])} cm /DarkPageImg Do Q\n"
-        ).encode("ascii")
+        if page_rot != 0:
+            annots = page.get("/Annots")
+            if isinstance(annots, pikepdf.Array):
+                for annot in annots:
+                    if not isinstance(annot, pikepdf.Dictionary):
+                        continue
+                    if "/Rect" in annot and len(annot["/Rect"]) >= 4:
+                        vr = _to_visual_bbox(_norm_box(annot["/Rect"]), crop, page_rot)
+                        annot[Name.Rect] = pikepdf.Array([_fmt(vr[0]), _fmt(vr[1]), _fmt(vr[2]), _fmt(vr[3])])
+                    if "/QuadPoints" in annot and isinstance(annot["/QuadPoints"], pikepdf.Array):
+                        qp = [float(v) for v in annot["/QuadPoints"]]
+                        new_qp: List[float] = []
+                        for qi in range(0, len(qp) - 1, 2):
+                            vx, vy = _to_visual_pt(qp[qi], qp[qi + 1], crop, page_rot)
+                            new_qp.extend([_fmt(vx), _fmt(vy)])
+                        annot[Name.QuadPoints] = pikepdf.Array(new_qp)
+                    if "/InkList" in annot and isinstance(annot["/InkList"], pikepdf.Array):
+                        new_il = pikepdf.Array()
+                        for stroke_arr in annot["/InkList"]:
+                            pts_raw = [float(v) for v in stroke_arr]
+                            new_s: List[float] = []
+                            for qi in range(0, len(pts_raw) - 1, 2):
+                                vx, vy = _to_visual_pt(pts_raw[qi], pts_raw[qi + 1], crop, page_rot)
+                                new_s.extend([_fmt(vx), _fmt(vy)])
+                            new_il.append(pikepdf.Array(new_s))
+                        annot[Name.InkList] = new_il
+                    if "/Vertices" in annot and isinstance(annot["/Vertices"], pikepdf.Array):
+                        vrts = [float(v) for v in annot["/Vertices"]]
+                        new_vs: List[float] = []
+                        for qi in range(0, len(vrts) - 1, 2):
+                            vx, vy = _to_visual_pt(vrts[qi], vrts[qi + 1], crop, page_rot)
+                            new_vs.extend([_fmt(vx), _fmt(vy)])
+                        annot[Name.Vertices] = pikepdf.Array(new_vs)
+                    if page_rot in (90, 270) and "/AP" in annot:
+                        del annot["/AP"]
+
+            vis_arr = pikepdf.Array([0, 0, _fmt(vis_w), _fmt(vis_h)])
+            page[Name.MediaBox] = vis_arr
+            page[Name.CropBox] = copy.copy(vis_arr)
+            for box_name in ("/TrimBox", "/BleedBox", "/ArtBox"):
+                if box_name in page:
+                    del page[box_name]
+            page[Name.Rotate] = 0
+            stream_bytes = (
+                f"q {_fmt(bg[0])} {_fmt(bg[1])} {_fmt(bg[2])} rg 0 0 {_fmt(vis_w)} {_fmt(vis_h)} re f Q\n"
+                f"q {_fmt(vis_w)} 0 0 {_fmt(vis_h)} 0 0 cm /DarkPageImg Do Q\n"
+            ).encode("ascii")
+        else:
+            page[Name.Rotate] = 0
+            uw = union_box[2] - union_box[0]
+            uh = union_box[3] - union_box[1]
+            stream_bytes = (
+                f"q {_fmt(bg[0])} {_fmt(bg[1])} {_fmt(bg[2])} rg "
+                f"{_fmt(union_box[0])} {_fmt(union_box[1])} {_fmt(uw)} {_fmt(uh)} re f Q\n"
+                f"q {_fmt(vis_w)} 0 0 {_fmt(vis_h)} {_fmt(crop[0])} {_fmt(crop[1])} cm /DarkPageImg Do Q\n"
+            ).encode("ascii")
         page[Name.Contents] = pdf.make_stream(stream_bytes)
 
     def _convert_vector_page(
@@ -1048,6 +2116,7 @@ class DarkModeConverter:
         page: pikepdf.Page,
         page_idx: int = 0,
         page_plan: Optional[PageEnhancePlan] = None,
+        dark_fg_bbox_keys: Optional[set] = None,
     ) -> None:
         """Rewrite a PDF page content stream using deferred paint-time OKLab color mapping."""
         crop, union_box = _get_page_boxes(page)
@@ -1055,9 +2124,9 @@ class DarkModeConverter:
         page[Name.Resources] = resources
 
         insts = pikepdf.parse_content_stream(page)
-        surface_stack: List[PaintedSurface] = [
+        surface_stack = _SurfaceIndex(
             PaintedSurface(bbox=union_box, mapped_rgb=self.theme.bg, orig_Y=1.0)
-        ]
+        )
 
         out_insts: List[Any] = []
         bg = self.theme.bg
@@ -1088,6 +2157,7 @@ class DarkModeConverter:
             surface_stack=surface_stack,
             page_idx=page_idx,
             page_plan=page_plan,
+            dark_fg_bbox_keys=dark_fg_bbox_keys,
         )
         # Isolate original stream transforms/clips inside outer q..Q so post-rules execute in identity space
         out_insts.append(ContentStreamInstruction([], Operator("q")))
@@ -1128,17 +2198,76 @@ class DarkModeConverter:
         page[Name.Contents] = pdf.make_stream(pikepdf.unparse_content_stream(out_insts))
         self._adapt_annotations(pdf, page, resources, surface_stack)
 
+    @staticmethod
+    def _eval_color_array(arr: pikepdf.Array) -> Optional[RGB]:
+        vals = [float(x) for x in arr]
+        if len(vals) == 1:
+            return (vals[0], vals[0], vals[0])
+        if len(vals) == 3:
+            return (vals[0], vals[1], vals[2])
+        if len(vals) == 4:
+            return _cmyk_to_rgb(*vals)
+        return None
+
+    def _adapt_da_bytes(
+        self, pdf: pikepdf.Pdf, da_bytes: bytes, surf_mapped: RGB, surf_orig_Y: float
+    ) -> Optional[bytes]:
+        """Rewrite PDF Default Appearance (/DA) color operators cleanly, injecting bright ink if absent."""
+        if not da_bytes:
+            return None
+        try:
+            insts = pikepdf.parse_content_stream(pdf.make_stream(da_bytes))
+        except Exception:
+            return None
+        new_insts: List[Any] = []
+        saw_color = False
+        for inst in insts:
+            if isinstance(inst, ContentStreamInlineImage):
+                new_insts.append(inst)
+                continue
+            op = str(inst.operator)
+            args = inst.operands
+            if op in ("g", "G") and args:
+                saw_color = True
+                g = max(0.0, min(1.0, float(args[-1])))
+                m = map_color((g, g, g), "text", self.theme, surf_mapped, surf_orig_Y)
+                new_insts.append(ContentStreamInstruction([_fmt(m[0]), _fmt(m[1]), _fmt(m[2])], Operator("rg" if op == "g" else "RG")))
+            elif op in ("rg", "RG") and len(args) >= 3:
+                saw_color = True
+                rgb = (max(0.0, min(1.0, float(args[-3]))), max(0.0, min(1.0, float(args[-2]))), max(0.0, min(1.0, float(args[-1]))))
+                m = map_color(rgb, "text", self.theme, surf_mapped, surf_orig_Y)
+                new_insts.append(ContentStreamInstruction([_fmt(m[0]), _fmt(m[1]), _fmt(m[2])], Operator(op)))
+            elif op in ("k", "K") and len(args) >= 4:
+                saw_color = True
+                rgb = _cmyk_to_rgb(float(args[-4]), float(args[-3]), float(args[-2]), float(args[-1]))
+                m = map_color(rgb, "text", self.theme, surf_mapped, surf_orig_Y)
+                new_insts.append(ContentStreamInstruction([_fmt(m[0]), _fmt(m[1]), _fmt(m[2])], Operator("rg" if op == "k" else "RG")))
+            else:
+                new_insts.append(inst)
+        if not saw_color:
+            m = map_color((0.0, 0.0, 0.0), "text", self.theme, surf_mapped, surf_orig_Y)
+            new_insts.insert(0, ContentStreamInstruction([_fmt(m[0]), _fmt(m[1]), _fmt(m[2])], Operator("rg")))
+        try:
+            return bytes(pikepdf.unparse_content_stream(new_insts)).strip()
+        except Exception:
+            return None
+
     def _adapt_annotations(
         self,
         pdf: pikepdf.Pdf,
         page: pikepdf.Page,
         page_resources: pikepdf.Dictionary,
-        surface_stack: List[PaintedSurface],
+        surface_stack: Any,
     ) -> None:
-        """Adapt annotation colors (/Highlight, /Ink, /FreeText) and /AP /N streams while keeping links intact."""
+        """Adapt annotation colors (/Highlight, /Ink, /FreeText, /Widget /DA+/MK) and /AP /N streams."""
         annots = page.get("/Annots")
         if not isinstance(annots, pikepdf.Array):
             return
+
+        acro_da: Any = None
+        acro = pdf.Root.get("/AcroForm")
+        if isinstance(acro, pikepdf.Dictionary):
+            acro_da = acro.get("/DA")
 
         for i, annot in enumerate(annots):
             if not isinstance(annot, pikepdf.Dictionary):
@@ -1158,14 +2287,7 @@ class DarkModeConverter:
                 bg_surf = surface_stack[0]
 
             if "/C" in annot and isinstance(annot["/C"], pikepdf.Array):
-                c_vals = [float(x) for x in annot["/C"]]
-                rgb_in: Optional[RGB] = None
-                if len(c_vals) == 1:
-                    rgb_in = (c_vals[0], c_vals[0], c_vals[0])
-                elif len(c_vals) == 3:
-                    rgb_in = (c_vals[0], c_vals[1], c_vals[2])
-                elif len(c_vals) == 4:
-                    rgb_in = _cmyk_to_rgb(*c_vals)
+                rgb_in = self._eval_color_array(annot["/C"])
                 if rgb_in is not None:
                     role = "surface" if subtype in ("/Highlight", "/Underline", "/StrikeOut", "/Squiggly") else "text"
                     mapped = map_color(rgb_in, role, self.theme, bg_surf.mapped_rgb, bg_surf.orig_Y)
@@ -1175,6 +2297,45 @@ class DarkModeConverter:
                 cur_ca = float(annot.get("/CA", 1.0))
                 if cur_ca > 0.38:
                     annot[Name.CA] = 0.38
+
+            field_bg_mapped, field_bg_orig_y = bg_surf.mapped_rgb, bg_surf.orig_Y
+            if subtype == "/Widget":
+                mk = annot.get("/MK")
+                if isinstance(mk, pikepdf.Dictionary):
+                    if "/BG" in mk and isinstance(mk["/BG"], pikepdf.Array):
+                        bg_rgb = self._eval_color_array(mk["/BG"])
+                        if bg_rgb is not None:
+                            field_bg_orig_y = wcag_luminance(bg_rgb)
+                            field_bg_mapped = map_color(
+                                bg_rgb, "surface", self.theme, bg_surf.mapped_rgb, bg_surf.orig_Y
+                            )
+                            mk[Name.BG] = pikepdf.Array(
+                                [_fmt(field_bg_mapped[0]), _fmt(field_bg_mapped[1]), _fmt(field_bg_mapped[2])]
+                            )
+                    if "/BC" in mk and isinstance(mk["/BC"], pikepdf.Array):
+                        bc_rgb = self._eval_color_array(mk["/BC"])
+                        if bc_rgb is not None:
+                            bc_mapped = map_color(bc_rgb, "border", self.theme, field_bg_mapped, field_bg_orig_y)
+                            mk[Name.BC] = pikepdf.Array([_fmt(bc_mapped[0]), _fmt(bc_mapped[1]), _fmt(bc_mapped[2])])
+                da_val = annot.get("/DA")
+                if da_val is None and isinstance(annot.get("/Parent"), pikepdf.Dictionary):
+                    da_val = annot["/Parent"].get("/DA")
+                if da_val is None:
+                    da_val = acro_da
+                if da_val is not None:
+                    try:
+                        new_da = self._adapt_da_bytes(pdf, bytes(da_val), field_bg_mapped, field_bg_orig_y)
+                        if new_da is not None:
+                            annot[Name.DA] = pikepdf.String(new_da)
+                    except Exception:
+                        pass
+            elif "/DA" in annot:
+                try:
+                    new_da = self._adapt_da_bytes(pdf, bytes(annot["/DA"]), field_bg_mapped, field_bg_orig_y)
+                    if new_da is not None:
+                        annot[Name.DA] = pikepdf.String(new_da)
+                except Exception:
+                    pass
 
             ap = annot.get("/AP")
             if isinstance(ap, pikepdf.Dictionary) and "/N" in ap:
@@ -1204,7 +2365,9 @@ class DarkModeConverter:
             ap_insts = pikepdf.parse_content_stream(ap_copy)
             fb = [float(v) for v in ap_copy.get("/BBox", [0, 0, 100, 100])]
             local_box = _norm_box(fb)
-            local_surf = [PaintedSurface(bbox=local_box, mapped_rgb=bg_surf.mapped_rgb, orig_Y=bg_surf.orig_Y)]
+            local_surf = _SurfaceIndex(
+                PaintedSurface(bbox=local_box, mapped_rgb=bg_surf.mapped_rgb, orig_Y=bg_surf.orig_Y)
+            )
             rewritten, extra_q = self._rewrite_instructions(
                 pdf=pdf,
                 insts=ap_insts,
@@ -1222,8 +2385,10 @@ class DarkModeConverter:
             pass
         return ap_copy
 
-    def _lookup_surface(self, px: float, py: float, surface_stack: List[PaintedSurface]) -> PaintedSurface:
+    def _lookup_surface(self, px: float, py: float, surface_stack: Any) -> PaintedSurface:
         """Find topmost painted surface covering (px, py) in reverse draw order."""
+        if isinstance(surface_stack, _SurfaceIndex):
+            return surface_stack.lookup(px, py)
         for surf in reversed(surface_stack):
             if _point_in_bbox(px, py, surf.bbox):
                 return surf
@@ -1236,6 +2401,7 @@ class DarkModeConverter:
         is_wm: bool,
         container_orig_y: float = 1.0,
         enhance_scan: bool = False,
+        owner_resources: Optional[pikepdf.Dictionary] = None,
     ) -> Tuple[pikepdf.Stream, str, float, float]:
         """Adapt and cache Image XObject by (objgen, role, dark_container); returns (stream, kind, orig_Y, mean_ink)."""
         if is_wm:
@@ -1251,7 +2417,14 @@ class DarkModeConverter:
         if cached is not None:
             return cached
 
-        pil_img = PdfImage(xobj).as_pil_image()
+        pil_img = self._decode_image_xobject_pil(xobj, owner_resources)
+        if pil_img is None:
+            val_skip = (xobj, "already_dark", 1.0, 1.0)
+            self._image_cache.put_item(key, val_skip)
+            return val_skip
+
+        src_filters = {f for f, _ in self._normalize_image_filters(xobj)}
+        src_was_jpeg = bool(src_filters & {"/DCTDecode", "/JPXDecode"})
         kind, orig_y = classify_pil_image(pil_img, is_watermark_hint=is_wm, container_orig_Y=container_orig_y)
 
         if kind == "watermark":
@@ -1265,16 +2438,31 @@ class DarkModeConverter:
             pil_out = adapt_scan_or_diagram_pil(
                 pil_img, self.theme, is_scan_like=is_scan, enhance_scan=(enhance_scan and is_scan)
             )
-            prefer_jpg = is_scan and pil_out.mode == "RGB" and (pil_out.width * pil_out.height >= 1_200_000)
-            new_obj = pdf.make_indirect(make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=prefer_jpg))
+            prefer_jpg = (src_was_jpeg or is_scan) and pil_out.mode == "RGB" and (
+                pil_out.width * pil_out.height >= (400_000 if src_was_jpeg else 1_200_000)
+            )
+            compact_pal = (not prefer_jpg) and (pil_img.mode in ("1", "L", "P") or is_scan)
+            new_obj = pdf.make_indirect(
+                make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=prefer_jpg, compact_palette=compact_pal)
+            )
             mean_ink = 1.0
         elif kind == "already_dark":
             new_obj = xobj
             mean_ink = 1.0
         else:
-            pil_out = adapt_photo_pil(pil_img, max_luma=0.90)
-            prefer_jpg = pil_out.mode == "RGB" and (pil_out.width * pil_out.height >= 400_000)
-            new_obj = pdf.make_indirect(make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=prefer_jpg))
+            # Avoid unnecessary re-encoding of dark/midtone JPEGs whose pixels all lie below knee=0.80
+            is_untouched_photo = False
+            if pil_img.mode in ("RGB", "L"):
+                extrema = pil_img.getextrema()
+                max_ch = extrema[1] if pil_img.mode == "L" else max(hi for _, hi in extrema)
+                if max_ch <= 204 and src_was_jpeg:
+                    is_untouched_photo = True
+            if is_untouched_photo:
+                new_obj = xobj
+            else:
+                pil_out = adapt_photo_pil(pil_img, max_luma=0.90)
+                prefer_jpg = pil_out.mode == "RGB" and (src_was_jpeg or (pil_out.width * pil_out.height >= 400_000))
+                new_obj = pdf.make_indirect(make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=prefer_jpg))
             mean_ink = 1.0
 
         val = (new_obj, kind, orig_y, mean_ink)
@@ -1310,10 +2498,12 @@ class DarkModeConverter:
         init_ctm: Matrix,
         init_clip: BBox,
         crop_area: float,
-        surface_stack: List[PaintedSurface],
+        surface_stack: Any,
         visited_forms: Optional[set] = None,
         page_idx: int = 0,
         page_plan: Optional[PageEnhancePlan] = None,
+        dark_fg_bbox_keys: Optional[set] = None,
+        init_oc_off: bool = False,
     ) -> Tuple[List[Any], int]:
         if visited_forms is None:
             visited_forms = set()
@@ -1328,6 +2518,7 @@ class DarkModeConverter:
         state = GState(ctm=init_ctm, clip_bbox=init_clip)
         stack: List[GState] = []
         out: List[Any] = []
+        mc_stack: List[bool] = []
 
         path_insts: List[Any] = []
         path_pts: List[Tuple[float, float]] = []
@@ -1338,6 +2529,26 @@ class DarkModeConverter:
         has_curves = False
         pending_clip = False
         in_text = False
+
+        def push_surface(bbox: BBox, mapped: RGB, orig_y: float) -> None:
+            if mc_stack and mc_stack[-1]:
+                return
+            if (not mc_stack) and init_oc_off:
+                return
+            eff_ca = max(0.0, min(1.0, min(state.ca, state.bm_alpha_cap)))
+            if eff_ca < 0.98:
+                cx_s = 0.5 * (bbox[0] + bbox[2])
+                cy_s = 0.5 * (bbox[1] + bbox[3])
+                under = self._lookup_surface(cx_s, cy_s, surface_stack)
+                eff_y = eff_ca * orig_y + (1.0 - eff_ca) * under.orig_Y
+                eff_rgb: RGB = (
+                    eff_ca * mapped[0] + (1.0 - eff_ca) * under.mapped_rgb[0],
+                    eff_ca * mapped[1] + (1.0 - eff_ca) * under.mapped_rgb[1],
+                    eff_ca * mapped[2] + (1.0 - eff_ca) * under.mapped_rgb[2],
+                )
+                surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=eff_rgb, orig_Y=eff_y))
+            else:
+                surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=mapped, orig_Y=orig_y))
 
         def emit_rg_if_needed(rgb: Optional[RGB]) -> None:
             if rgb is None:
@@ -1372,11 +2583,13 @@ class DarkModeConverter:
         extgs_map = get_res_dict("/ExtGState")
         shading_map = get_res_dict("/Shading")
         pattern_map = get_res_dict("/Pattern")
+        props_map = get_res_dict("/Properties")
         active_fill_pat: Optional[Tuple[pikepdf.Name, RGB, float]] = None
         active_stroke_pat: Optional[pikepdf.Name] = None
         pat_stack: List[Tuple[Optional[Tuple[pikepdf.Name, RGB, float]], Optional[pikepdf.Name]]] = []
 
         for inst in insts:
+            cur_oc_off = mc_stack[-1] if mc_stack else init_oc_off
             if isinstance(inst, ContentStreamInlineImage):
                 im = inst.iimage
                 try:
@@ -1388,9 +2601,11 @@ class DarkModeConverter:
                         out.append(inst)
                         continue
 
-                    if min(im.width, im.height) >= 32:
+                    if max(im.width, im.height) >= 8 and (im.width * im.height) >= 16:
                         pil_in = im.as_pil_image()
-                        kind, orig_y = classify_pil_image(pil_in)
+                        img_bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], state.ctm), state.clip_bbox)
+                        isurf = self._lookup_surface(0.5 * (img_bbox[0] + img_bbox[2]), 0.5 * (img_bbox[1] + img_bbox[3]), surface_stack)
+                        kind, orig_y = classify_pil_image(pil_in, container_orig_Y=isurf.orig_Y)
                         if kind == "scan_or_diagram" or (kind == "photo" and has_bright_glare(pil_in)):
                             if kind == "scan_or_diagram":
                                 pil_out = adapt_scan_or_diagram_pil(pil_in, self.theme, is_scan_like=min(im.width, im.height) >= 900)
@@ -1400,13 +2615,17 @@ class DarkModeConverter:
                                 mapped_img_bg = (orig_y, orig_y, orig_y)
                             self._inline_counter += 1
                             inl_name = Name(f"/Im_inl_{self._inline_counter}")
-                            new_xobj = pdf.make_indirect(make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=False))
+                            new_xobj = pdf.make_indirect(
+                                make_pdf_image_xobject(
+                                    pdf, pil_out, prefer_jpeg=False, compact_palette=(pil_out.mode in ("P", "L", "1"))
+                                )
+                            )
                             if "/XObject" not in resources:
                                 resources[Name.XObject] = pikepdf.Dictionary()
                             resources["/XObject"][inl_name] = new_xobj
                             xobjs_map = resources["/XObject"]
-                            img_bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], state.ctm), state.clip_bbox)
-                            surface_stack.append(PaintedSurface(bbox=img_bbox, mapped_rgb=mapped_img_bg, orig_Y=orig_y))
+                            if kind != "already_dark":
+                                push_surface(img_bbox, mapped_img_bg, orig_y)
                             out.append(ContentStreamInstruction([inl_name], Operator("Do")))
                             continue
                 except Exception:
@@ -1417,7 +2636,24 @@ class DarkModeConverter:
             op = str(inst.operator)
             args = inst.operands
 
-            if op == "q":
+            if op == "BMC":
+                mc_stack.append(cur_oc_off)
+                out.append(inst)
+            elif op == "BDC":
+                hidden_oc = False
+                if len(args) >= 2 and args[0] == Name.OC:
+                    oc_dict = args[1] if isinstance(args[1], pikepdf.Dictionary) else (
+                        props_map.get(args[1]) if props_map and isinstance(args[1], pikepdf.Name) else None
+                    )
+                    if oc_dict is not None:
+                        hidden_oc = self._is_oc_hidden(oc_dict)
+                mc_stack.append(cur_oc_off or hidden_oc)
+                out.append(inst)
+            elif op == "EMC":
+                if mc_stack:
+                    mc_stack.pop()
+                out.append(inst)
+            elif op == "q":
                 stack.append(state.clone())
                 gs_dict_stack.append((active_gs_name, active_gs_dict))
                 pat_stack.append((active_fill_pat, active_stroke_pat))
@@ -1446,16 +2682,44 @@ class DarkModeConverter:
                         state.ca = float(gs_obj["/ca"])
                     if "/CA" in gs_obj:
                         state.CA = float(gs_obj["/CA"])
-                    bm = str(gs_obj.get("/BM", "/Normal"))
-                    if bm in ("/Multiply", "/Darken"):
-                        cloned_bm = copy.copy(gs_obj)
-                        cloned_bm[Name.BM] = Name.Normal
-                        if "/ca" not in cloned_bm:
-                            cloned_bm[Name.ca] = 0.35
-                        new_name = Name(f"{gname}_dm")
+                    raw_bm = gs_obj.get("/BM")
+                    bm_name: Optional[str] = None
+                    if isinstance(raw_bm, pikepdf.Name):
+                        bm_name = str(raw_bm)
+                    elif isinstance(raw_bm, pikepdf.Array):
+                        for bitem in raw_bm:
+                            if isinstance(bitem, pikepdf.Name):
+                                bm_name = str(bitem)
+                                break
+                    if bm_name is not None:
+                        if bm_name in ("/Multiply", "/Darken", "/Screen"):
+                            state.bm_alpha_cap = 0.35
+                        else:
+                            state.bm_alpha_cap = 1.0
+                    force_bm_normal = bm_name in ("/Multiply", "/Darken", "/Screen")
+                    orig_gs_ca = float(gs_obj.get("/ca", 1.0))
+                    orig_gs_CA = float(gs_obj.get("/CA", 1.0))
+                    need_clone = force_bm_normal or (
+                        state.bm_alpha_cap < 1.0
+                        and (orig_gs_ca > state.bm_alpha_cap or orig_gs_CA > state.bm_alpha_cap or "/ca" not in gs_obj)
+                    )
+                    if need_clone:
+                        cap = state.bm_alpha_cap
+                        cache_k = ("bm", gs_obj.objgen, cap, force_bm_normal)
+                        if cache_k in self._gs_cache:
+                            cloned_ind = self._gs_cache[cache_k]
+                        else:
+                            cloned_bm = copy.copy(gs_obj)
+                            if force_bm_normal:
+                                cloned_bm[Name.BM] = Name.Normal
+                            cloned_bm[Name.ca] = min(orig_gs_ca, cap)
+                            cloned_bm[Name.CA] = min(orig_gs_CA, cap)
+                            cloned_ind = pdf.make_indirect(cloned_bm)
+                            self._gs_cache[cache_k] = cloned_ind
+                        new_name = Name(f"{gname}_dm_{int(round(cap * 100))}")
                         if "/ExtGState" not in resources:
                             resources[Name.ExtGState] = pikepdf.Dictionary()
-                        resources["/ExtGState"][new_name] = pdf.make_indirect(cloned_bm)
+                        resources["/ExtGState"][new_name] = cloned_ind
                         extgs_map = resources["/ExtGState"]
                         out.append(ContentStreamInstruction([new_name], Operator("gs")))
                         continue
@@ -1495,6 +2759,7 @@ class DarkModeConverter:
                 state.raw_stroke = _eval_color_operands(state.stroke_cs, args)
             elif op in ("sc", "scn"):
                 if state.fill_cs.kind == "Pattern":
+                    state.raw_fill = None
                     if args and isinstance(args[-1], pikepdf.Name) and pattern_map and args[-1] in pattern_map:
                         pname = args[-1]
                         pobj = pattern_map[pname]
@@ -1508,17 +2773,19 @@ class DarkModeConverter:
                             resources["/Pattern"][new_pname] = new_pat
                             pattern_map = resources["/Pattern"]
                             active_fill_pat = (new_pname, avg_mapped, avg_orig_y)
-                            state.raw_fill = None
                         else:
                             active_fill_pat = None
                             out.append(ContentStreamInstruction([Name.Pattern], Operator("cs")))
                             out.append(inst)
                             state.emitted_rg = None
+                    else:
+                        active_fill_pat = None
                 else:
                     active_fill_pat = None
                     state.raw_fill = _eval_color_operands(state.fill_cs, args)
             elif op in ("SC", "SCN"):
                 if state.stroke_cs.kind == "Pattern":
+                    state.raw_stroke = None
                     if args and isinstance(args[-1], pikepdf.Name) and pattern_map and args[-1] in pattern_map:
                         pname = args[-1]
                         pobj = pattern_map[pname]
@@ -1532,12 +2799,13 @@ class DarkModeConverter:
                             resources["/Pattern"][new_pname] = new_pat
                             pattern_map = resources["/Pattern"]
                             active_stroke_pat = new_pname
-                            state.raw_stroke = None
                         else:
                             active_stroke_pat = None
                             out.append(ContentStreamInstruction([Name.Pattern], Operator("CS")))
                             out.append(inst)
                             state.emitted_RG = None
+                    else:
+                        active_stroke_pat = None
                 else:
                     active_stroke_pat = None
                     state.raw_stroke = _eval_color_operands(state.stroke_cs, args)
@@ -1552,7 +2820,7 @@ class DarkModeConverter:
                         resources[Name.Shading] = pikepdf.Dictionary()
                     resources["/Shading"][new_sh_name] = new_sh
                     shading_map = resources["/Shading"]
-                    surface_stack.append(PaintedSurface(bbox=state.clip_bbox, mapped_rgb=avg_mapped, orig_Y=avg_orig_y))
+                    push_surface(state.clip_bbox, avg_mapped, avg_orig_y)
                     out.append(ContentStreamInstruction([new_sh_name], Operator("sh")))
                 else:
                     out.append(inst)
@@ -1752,13 +3020,13 @@ class DarkModeConverter:
                     out.append(ContentStreamInstruction([Name.Pattern], Operator("cs")))
                     out.append(ContentStreamInstruction([pname_dm], Operator("scn")))
                     state.emitted_rg = None
-                    surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=pat_mapped, orig_Y=pat_orig_y))
+                    push_surface(bbox, pat_mapped, pat_orig_y)
                 elif does_fill and state.raw_fill is not None:
                     orig_y_fill = wcag_luminance(state.raw_fill)
                     surf = self._lookup_surface(cx, cy, surface_stack)
                     if area >= 0.65 * crop_area and orig_y_fill > 0.80:
                         drop_fill = True
-                        surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=self.theme.bg, orig_Y=1.0))
+                        push_surface(bbox, self.theme.bg, 1.0)
                     else:
                         is_thin_ortho = (
                             (not has_curves)
@@ -1773,7 +3041,13 @@ class DarkModeConverter:
                             and orig_y_fill >= 0.90
                             and (has_curves or area < 2500.0)
                         )
-                        is_vector_glyph_run = (subpath_count > 4) or (area < 400.0 and has_curves and len(path_pts) > 24)
+                        bbox_key = (round(bbox[0], 1), round(bbox[1], 1), round(bbox[2], 1), round(bbox[3], 1))
+                        is_curved_glyph = has_curves and (len(path_pts) > 24 or subpath_count >= 2) and area < 0.04 * crop_area
+                        is_dark_fg = (orig_y_fill < 0.12) and (
+                            (dark_fg_bbox_keys is not None and bbox_key in dark_fg_bbox_keys)
+                            or is_curved_glyph
+                        )
+                        is_vector_glyph_run = (subpath_count > 4) or (area < 400.0 and has_curves and len(path_pts) > 24) or is_dark_fg
                         is_surface = (not is_vector_glyph_run) and (not is_white_icon_on_dark) and (
                             (area >= 400.0)
                             or ((not has_curves) and min(pw, ph) >= 6.0 and area >= 120.0)
@@ -1787,9 +3061,7 @@ class DarkModeConverter:
                         elif is_surface:
                             mapped_fill = map_color(state.raw_fill, "surface", self.theme, surf.mapped_rgb, surf.orig_Y)
                             emit_rg_if_needed(mapped_fill)
-                            surface_stack.append(
-                                PaintedSurface(bbox=bbox, mapped_rgb=mapped_fill, orig_Y=orig_y_fill)
-                            )
+                            push_surface(bbox, mapped_fill, orig_y_fill)
                         else:
                             mapped_fill = map_color(state.raw_fill, "text", self.theme, surf.mapped_rgb, surf.orig_Y)
                             emit_rg_if_needed(mapped_fill)
@@ -1830,6 +3102,7 @@ class DarkModeConverter:
                 xname = args[0]
                 xobj = xobjs_map[xname]
                 subtype = xobj.get("/Subtype")
+                obj_oc_hidden = cur_oc_off or ("/OC" in xobj and self._is_oc_hidden(xobj["/OC"]))
 
                 if subtype == Name.Image:
                     img_bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], state.ctm), state.clip_bbox)
@@ -1855,6 +3128,7 @@ class DarkModeConverter:
                         is_wm=is_wm,
                         container_orig_y=img_bg_surf.orig_Y,
                         enhance_scan=(self.enhance != "off" and img_cov >= 0.50),
+                        owner_resources=resources or parent_resources,
                     )
                     new_name = Name(f"{xname}_{'wm' if is_wm else 'dm'}")
                     if "/XObject" not in resources:
@@ -1883,11 +3157,9 @@ class DarkModeConverter:
                             out.append(ContentStreamInstruction([new_name], Operator("Do")))
                             out.append(ContentStreamInstruction([], Operator("Q")))
                             continue
-                    else:
+                    elif not obj_oc_hidden:
                         mapped_img_bg = self.theme.bg if kind == "scan_or_diagram" else (orig_y, orig_y, orig_y)
-                        surface_stack.append(
-                            PaintedSurface(bbox=img_bbox, mapped_rgb=mapped_img_bg, orig_Y=orig_y)
-                        )
+                        push_surface(img_bbox, mapped_img_bg, orig_y)
 
                     out.append(ContentStreamInstruction([new_name], Operator("Do")))
 
@@ -1922,21 +3194,31 @@ class DarkModeConverter:
                                     has_enhance_overlap = True
                                     break
 
+                    has_fg_overlap = False
+                    if dark_fg_bbox_keys:
+                        fb_pad = (form_bbox[0] - 1.0, form_bbox[1] - 1.0, form_bbox[2] + 1.0, form_bbox[3] + 1.0)
+                        for fk in dark_fg_bbox_keys:
+                            if not (fk[2] < fb_pad[0] or fb_pad[2] < fk[0] or fk[3] < fb_pad[1] or fb_pad[3] < fk[1]):
+                                has_fg_overlap = True
+                                break
+
+                    needs_pos_key = has_enhance_overlap or has_fg_overlap
                     ctx_suffix = (
                         f"_p{page_idx}_{round(eff_ctm[4], 1)}_{round(eff_ctm[5], 1)}"
-                        if has_enhance_overlap
+                        if needs_pos_key
                         else ""
                     )
                     ctx_key = (
                         og,
-                        f"{round(eff_ctm[0], 3)}_{round(eff_ctm[3], 3)}_{round(bg_surf.orig_Y, 1)}_{rgb_to_hex(bg_surf.mapped_rgb)}{ctx_suffix}",
+                        f"{round(eff_ctm[0], 3)}_{round(eff_ctm[1], 3)}_{round(eff_ctm[2], 3)}_{round(eff_ctm[3], 3)}_{round(bg_surf.orig_Y, 1)}_{rgb_to_hex(bg_surf.mapped_rgb)}{ctx_suffix}",
                     )
-                    cached_form = self._form_cache.get_item(ctx_key)
-                    if cached_form is None:
+                    cached_entry = self._form_cache.get_item(ctx_key)
+                    if cached_entry is None:
                         form_copy = pdf.make_indirect(copy.copy(xobj))
                         form_res = _clone_resource_dict(form_copy.get("/Resources"))
                         form_copy[Name.Resources] = form_res
 
+                        start_surf_idx = len(surface_stack)
                         form_insts = pikepdf.parse_content_stream(form_copy)
                         rewritten_form, f_extra_q = self._rewrite_instructions(
                             pdf=pdf,
@@ -1950,12 +3232,29 @@ class DarkModeConverter:
                             visited_forms=visited_forms,
                             page_idx=page_idx,
                             page_plan=page_plan if has_enhance_overlap else None,
+                            dark_fg_bbox_keys=dark_fg_bbox_keys,
+                            init_oc_off=obj_oc_hidden,
                         )
                         for _ in range(f_extra_q):
                             rewritten_form.append(ContentStreamInstruction([], Operator("Q")))
                         form_copy.write(pikepdf.unparse_content_stream(rewritten_form))
-                        self._form_cache.put_item(ctx_key, form_copy)
+                        deltas = list(surface_stack[start_surf_idx:])
+                        self._form_cache.put_item(ctx_key, (form_copy, eff_ctm[4], eff_ctm[5], deltas))
                         cached_form = form_copy
+                    else:
+                        cached_form, c_tx, c_ty, deltas = cached_entry
+                        if not obj_oc_hidden:
+                            dx = eff_ctm[4] - c_tx
+                            dy = eff_ctm[5] - c_ty
+                            for ds in deltas:
+                                shifted = _intersect_bbox(
+                                    (ds.bbox[0] + dx, ds.bbox[1] + dy, ds.bbox[2] + dx, ds.bbox[3] + dy),
+                                    form_bbox,
+                                )
+                                if _bbox_area(shifted) > 0.0:
+                                    surface_stack.append(
+                                        PaintedSurface(bbox=shifted, mapped_rgb=ds.mapped_rgb, orig_Y=ds.orig_Y)
+                                    )
 
                     visited_forms.remove(og)
                     new_fname = Name(f"{xname}_dm")

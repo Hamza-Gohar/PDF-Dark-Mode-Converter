@@ -755,3 +755,292 @@ def test_docx_cli_routing_collisions_and_libreoffice_render(tmp_path: Path) -> N
     rc_pdf = cli_main([str(dark_docx), "--to", "pdf", "--quiet"])
     assert rc_pdf == EXIT_OK
     assert (batch_dir / "sample (Dark Mode).pdf").exists()
+
+
+def test_docx_p0_missing_rels_synthesis_and_render(tmp_path: Path) -> None:
+    """Minimal DOCX omitting word/_rels/document.xml.rels & settings.xml must synthesize rels so background renders dark."""
+    doc_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{W_TRANS}">
+  <w:body>
+    <w:p><w:r><w:t>Minimal Bare Document</w:t></w:r></w:p>
+  </w:body>
+</w:document>""".encode("utf-8")
+    ct_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="{CT_PKG}">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>""".encode("utf-8")
+    top_rels = _make_rels_xml([("rId1", f"{REL_OFFICE}/officeDocument", "word/document.xml")])
+
+    src = tmp_path / "minimal_bare.docx"
+    out = tmp_path / "minimal_bare_dark.docx"
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("_rels/.rels", top_rels)
+        zf.writestr("word/document.xml", doc_xml)
+
+    DocxDarkModeConverter("warm-charcoal").convert(src, out)
+    with zipfile.ZipFile(out, "r") as zf:
+        names = set(zf.namelist())
+        assert "word/settings.xml" in names
+        assert "word/_rels/document.xml.rels" in names
+        rels_el = etree.fromstring(zf.read("word/_rels/document.xml.rels"))
+        assert any(r.get("Target") == "settings.xml" and r.get("Type", "").endswith("/settings") for r in rels_el)
+
+    if shutil.which("libreoffice") or shutil.which("soffice"):
+        pdf_out = tmp_path / "minimal_bare_dark.pdf"
+        export_docx_to_pdf(out, pdf_out)
+        rep = audit_pdf_pixels(pdf_out, theme_name="warm-charcoal", dpi=100)
+        assert not rep["failures"], rep
+        assert rep["max_bg_err"] <= 6.0
+
+
+def test_docx_p1_numbering_omml_sdt_pattfill_chart_smartart_svg_pstyle(tmp_path: Path) -> None:
+    """Verify numbering.xml <w:lvl><w:rPr>, OMML ctrlPr/<m:r>, SDT table rows, pattFill, chart ser/Ex, SmartArt, SVG, & dark-cell pStyle."""
+    M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    C_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+    WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+    WPS_NS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+    DGM_NS = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+    DSP_NS = "http://schemas.microsoft.com/office/drawing/2008/diagram"
+    ASVG_NS = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+
+    styles_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="{W_TRANS}">
+  <w:style w:type="paragraph" w:styleId="GoldHdr">
+    <w:rPr><w:color w:val="C97A00"/></w:rPr>
+  </w:style>
+</w:styles>""".encode("utf-8")
+
+    numbering_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="{W_TRANS}">
+  <w:abstractNum w:abstractNumId="1">
+    <w:lvl w:ilvl="0">
+      <w:rPr><w:color w:val="000000"/></w:rPr>
+    </w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+</w:numbering>""".encode("utf-8")
+
+    doc_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{W_TRANS}" xmlns:r="{R_TRANS}" xmlns:m="{M_NS}" xmlns:wp="{WP_NS}" xmlns:a="{A_NS}" xmlns:wps="{WPS_NS}" xmlns:asvg="{ASVG_NS}">
+  <w:body>
+    <w:p>
+      <w:pPr><w:shd w:val="clear" w:fill="102030"/></w:pPr>
+      <m:oMath>
+        <m:f>
+          <m:fPr><m:ctrlPr><w:rPr><w:color w:val="000000"/></w:rPr></m:ctrlPr></m:fPr>
+          <m:num><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>x</m:t></m:r></m:num>
+          <m:den><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>y</m:t></m:r></m:den>
+        </m:f>
+      </m:oMath>
+    </w:p>
+    <w:tbl>
+      <w:sdt><w:sdtContent>
+        <w:tr><w:ins w:id="1">
+          <w:tc>
+            <w:tcPr><w:shd w:val="clear" w:fill="102030"/></w:tcPr>
+            <w:p><w:pPr><w:pStyle w:val="GoldHdr"/></w:pPr><w:r><w:t>Gold Cell Header</w:t></w:r></w:p>
+          </w:tc>
+        </w:ins></w:tr>
+      </w:sdtContent></w:sdt>
+    </w:tbl>
+    <w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData>
+      <wps:wsp>
+        <wps:spPr>
+          <a:prstGeom prst="rect"/>
+          <a:pattFill prst="pct20">
+            <a:fgClr><a:srgbClr val="000000"/></a:fgClr>
+            <a:bgClr><a:srgbClr val="FFFFFF"/></a:bgClr>
+          </a:pattFill>
+        </wps:spPr>
+      </wps:wsp>
+    </a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+    <w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData>
+      <pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+        <pic:blipFill>
+          <a:blip r:embed="rId2">
+            <a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><asvg:svgBlip r:embed="rId9"/></a:ext></a:extLst>
+          </a:blip>
+        </pic:blipFill>
+      </pic:pic>
+    </a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>""".encode("utf-8")
+
+    chart_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="{C_NS}" xmlns:a="{A_NS}">
+  <c:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></c:spPr>
+  <c:chart>
+    <c:plotArea>
+      <c:barChart>
+        <c:ser><c:spPr><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val="111111"/></a:solidFill></a:ln></c:spPr></c:ser>
+        <c:ser><c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></c:spPr></c:ser>
+      </c:barChart>
+    </c:plotArea>
+  </c:chart>
+</c:chartSpace>""".encode("utf-8")
+
+    dgm_colors = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dgm:colorsDef xmlns:dgm="{DGM_NS}" xmlns:a="{A_NS}">
+  <dgm:styleLbl name="node0">
+    <dgm:fillClrLst><a:srgbClr val="FFFFFF"/><a:srgbClr val="EFEFEF"/></dgm:fillClrLst>
+    <dgm:txFillClrLst><a:srgbClr val="FFFFFF"/><a:srgbClr val="000000"/></dgm:txFillClrLst>
+  </dgm:styleLbl>
+</dgm:colorsDef>""".encode("utf-8")
+
+    dgm_drawing = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dsp="{DSP_NS}" xmlns:a="{A_NS}">
+  <dsp:spTree>
+    <dsp:sp>
+      <dsp:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></dsp:spPr>
+      <dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>SmartNode</a:t></a:r></a:p></dsp:txBody>
+    </dsp:sp>
+  </dsp:spTree>
+</dsp:drawing>""".encode("utf-8")
+
+    svg_bytes = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        b'<style>.cls{fill:#111111;stroke:#000000}</style>'
+        b'<rect width="100%" height="100%" fill="#FFFFFF"/>'
+        b'<path d="M10 10 L90 90"/>'
+        b'<text class="cls" x="20" y="50">Hi</text>'
+        b'</svg>'
+    )
+    png_buf = io.BytesIO()
+    Image.new("RGB", (40, 40), (255, 255, 255)).save(png_buf, format="PNG")
+
+    rels = _make_rels_xml([
+        ("rId1", f"{REL_OFFICE}/styles", "styles.xml"),
+        ("rId2", f"{REL_OFFICE}/image", "media/fallback.png"),
+        ("rId3", f"{REL_OFFICE}/numbering", "numbering.xml"),
+        ("rId4", f"{REL_OFFICE}/chart", "charts/chart1.xml"),
+        ("rId9", f"{REL_OFFICE}/image", "media/icon.svg"),
+    ])
+
+    src = _build_docx(
+        tmp_path / "p1_ooxml.docx",
+        {
+            "word/document.xml": doc_xml,
+            "word/styles.xml": styles_xml,
+            "word/numbering.xml": numbering_xml,
+            "word/charts/chart1.xml": chart_xml,
+            "word/diagrams/colors1.xml": dgm_colors,
+            "word/diagrams/drawing1.xml": dgm_drawing,
+            "word/media/fallback.png": png_buf.getvalue(),
+            "word/media/icon.svg": svg_bytes,
+            "word/_rels/document.xml.rels": rels,
+        },
+    )
+    out = tmp_path / "p1_ooxml_dark.docx"
+    DocxDarkModeConverter("warm-charcoal").convert(src, out)
+
+    num_out = _read_zip_xml(out, "word/numbering.xml")
+    lvl_clr = num_out.find(f".//{{{W_TRANS}}}lvl//{{{W_TRANS}}}color").get(f"{{{W_TRANS}}}val")
+    assert wcag_luminance(hex_to_rgb(lvl_clr)) > 0.55
+
+    doc_out = _read_zip_xml(out, "word/document.xml")
+    ctrl_clr = doc_out.find(f".//{{{M_NS}}}ctrlPr//{{{W_TRANS}}}color").get(f"{{{W_TRANS}}}val")
+    assert wcag_luminance(hex_to_rgb(ctrl_clr)) > 0.55
+
+    # Ensure <m:r> places synthetic <w:rPr> strictly AFTER <m:rPr>
+    mr = doc_out.find(f".//{{{M_NS}}}r")
+    tags = [c.tag for c in mr]
+    assert tags.index(f"{{{M_NS}}}rPr") < tags.index(f"{{{W_TRANS}}}rPr")
+
+    # GoldHdr explicit pStyle inside dark cell retains chromatic hue (not crushed to monochrome gray/ivory)
+    cell_run_clr = doc_out.find(f".//{{{W_TRANS}}}tc//{{{W_TRANS}}}rPr/{{{W_TRANS}}}color").get(f"{{{W_TRANS}}}val")
+    c_rgb = hex_to_rgb(cell_run_clr)
+    assert c_rgb[0] > c_rgb[2] + 0.08
+    assert wcag_contrast(c_rgb, hex_to_rgb("16181D")) >= 5.5
+
+    # pattFill background darkened and foreground border muted
+    patt = doc_out.find(f".//{{{A_NS}}}pattFill")
+    assert wcag_luminance(hex_to_rgb(patt.find(f"{{{A_NS}}}bgClr/{{{A_NS}}}srgbClr").get("val"))) < 0.05
+
+    # Chart series black bar lifted >= 3.0 vs surface_card (#22262E) & white bar darkened
+    chart_out = _read_zip_xml(out, "word/charts/chart1.xml")
+    sers = chart_out.findall(f".//{{{C_NS}}}ser")
+    bar0 = sers[0].find(f".//{{{A_NS}}}solidFill/{{{A_NS}}}srgbClr").get("val")
+    bar1 = sers[1].find(f".//{{{A_NS}}}solidFill/{{{A_NS}}}srgbClr").get("val")
+    assert wcag_contrast(hex_to_rgb(bar0), hex_to_rgb("22262E")) >= 3.0
+    assert wcag_luminance(hex_to_rgb(bar1)) < 0.15
+
+    # SmartArt colors & drawing shapes preserve <a:srgbClr>, adapt ALL children, & insert <a:solidFill>
+    dgm_c_out = _read_zip_xml(out, "word/diagrams/colors1.xml")
+    fills = [el.get("val") for el in dgm_c_out.findall(f".//{{{DGM_NS}}}fillClrLst/{{{A_NS}}}srgbClr")]
+    txs = [el.get("val") for el in dgm_c_out.findall(f".//{{{DGM_NS}}}txFillClrLst/{{{A_NS}}}srgbClr")]
+    assert len(fills) == 2 and all(wcag_luminance(hex_to_rgb(v)) < 0.12 for v in fills)
+    assert len(txs) == 2 and all(wcag_luminance(hex_to_rgb(v)) > 0.55 for v in txs)
+    dgm_d_out = _read_zip_xml(out, "word/diagrams/drawing1.xml")
+    assert dgm_d_out.find(f".//{{{A_NS}}}rPr/{{{A_NS}}}solidFill/{{{A_NS}}}srgbClr") is not None
+
+    # Embedded SVG via svgBlip rewritten inline including default-fill <path>, white canvas <rect>, and <style>
+    svg_out = _read_zip_xml(out, "word/media/icon.svg")
+    rect_fill = svg_out.find(".//{http://www.w3.org/2000/svg}rect").get("fill").lstrip("#")
+    path_fill = svg_out.find(".//{http://www.w3.org/2000/svg}path").get("fill").lstrip("#")
+    style_txt = svg_out.find(".//{http://www.w3.org/2000/svg}style").text
+    assert wcag_luminance(hex_to_rgb(rect_fill)) < 0.05
+    assert wcag_luminance(hex_to_rgb(path_fill)) > 0.55
+    assert "#111111" not in style_txt and "#000000" not in style_txt
+
+
+def test_docx_p1_chart_style_multihop_scheme_map(tmp_path: Path) -> None:
+    """Verify style*.xml iterates across all nodes after mutation and resolves 2-hop clrSchemeMapping."""
+    a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    doc_xml = f'<w:document xmlns:w="{W_TRANS}"><w:body><w:p><w:r><w:t>Chart style</w:t></w:r></w:p></w:body></w:document>'.encode("utf-8")
+    settings_xml = (
+        f'<w:settings xmlns:w="{W_TRANS}">'
+        f'<w:clrSchemeMapping w:bg1="light1" w:tx1="dark1"/>'
+        f'</w:settings>'
+    ).encode("utf-8")
+    theme_xml = (
+        f'<a:theme xmlns:a="{a_ns}" name="T"><a:themeElements><a:clrScheme name="C">'
+        f'<a:dk1><a:srgbClr val="000000"/></a:dk1>'
+        f'<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+        f'<a:dk2><a:srgbClr val="222222"/></a:dk2>'
+        f'<a:lt2><a:srgbClr val="EEEEEE"/></a:lt2>'
+        f'<a:accent1><a:srgbClr val="4472C4"/></a:accent1>'
+        f'<a:accent2><a:srgbClr val="ED7D31"/></a:accent2>'
+        f'<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>'
+        f'<a:accent4><a:srgbClr val="FFC000"/></a:accent4>'
+        f'<a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>'
+        f'<a:accent6><a:srgbClr val="70AD47"/></a:accent6>'
+        f'<a:hlink><a:srgbClr val="0563C1"/></a:hlink>'
+        f'<a:folHlink><a:srgbClr val="954F72"/></a:folHlink>'
+        f'</a:clrScheme></a:themeElements></a:theme>'
+    ).encode("utf-8")
+    cs_ns = "http://schemas.microsoft.com/office/drawing/2012/chartStyle"
+    style1_xml = (
+        f'<cs:chartStyle xmlns:cs="{cs_ns}" xmlns:a="{a_ns}" id="240">'
+        f'<cs:axisTitle><cs:fontRef idx="minor"><a:srgbClr val="797979"/></cs:fontRef></cs:axisTitle>'
+        f'<cs:chartArea><cs:fontRef idx="minor"><a:schemeClr val="tx1"/></cs:fontRef>'
+        f'<cs:spPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill>'
+        f'<a:ln w="9525"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="15000"/><a:lumOff val="85000"/></a:schemeClr></a:solidFill></a:ln>'
+        f'</cs:spPr></cs:chartArea>'
+        f'<cs:dataLabelCallout><cs:spPr><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></cs:spPr></cs:dataLabelCallout>'
+        f'</cs:chartStyle>'
+    ).encode("utf-8")
+    src = _build_docx(
+        tmp_path / "p1_cs.docx",
+        {
+            "word/document.xml": doc_xml,
+            "word/settings.xml": settings_xml,
+            "word/theme/theme1.xml": theme_xml,
+            "word/charts/style1.xml": style1_xml,
+        },
+    )
+    out = tmp_path / "p1_cs_dark.docx"
+    DocxDarkModeConverter("warm-charcoal").convert(src, out)
+    cs_out = _read_zip_xml(out, "word/charts/style1.xml")
+    assert not cs_out.findall(f".//{{{a_ns}}}schemeClr")
+    area_fill = cs_out.find(f".//{{{cs_ns}}}chartArea/{{{cs_ns}}}spPr/{{{a_ns}}}solidFill/{{{a_ns}}}srgbClr").get("val")
+    area_ln = cs_out.find(f".//{{{cs_ns}}}chartArea/{{{cs_ns}}}spPr/{{{a_ns}}}ln/{{{a_ns}}}solidFill/{{{a_ns}}}srgbClr").get("val")
+    callout_fill = cs_out.find(f".//{{{cs_ns}}}dataLabelCallout/{{{cs_ns}}}spPr/{{{a_ns}}}solidFill/{{{a_ns}}}srgbClr").get("val")
+    assert wcag_luminance(hex_to_rgb(area_fill)) < 0.05
+    assert wcag_luminance(hex_to_rgb(area_ln)) < 0.15
+    assert wcag_luminance(hex_to_rgb(callout_fill)) < 0.05
+
+
