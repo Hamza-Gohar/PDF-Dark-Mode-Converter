@@ -103,6 +103,21 @@ def classify_pil_image(
     border_vis = border_mask & vis_mask
     border_luma = float(np.median(_luma_709(rgb[border_vis]))) if np.any(border_vis) else mean_luma
 
+    # Scanner-lid dark margin framing white paper interior -> still a light-paper scan
+    if trans_frac < 0.15 and border_luma < 0.25 and sh >= 16 and sw >= 16:
+        ibh = max(1, sh // 8)
+        ibw = max(1, sw // 8)
+        int_vis = vis_mask[ibh:-ibh, ibw:-ibw]
+        if np.any(int_vis):
+            int_rgb = rgb[ibh:-ibh, ibw:-ibw][int_vis]
+            int_luma = _luma_709(int_rgb)
+            int_sat = np.max(int_rgb, axis=-1) - np.min(int_rgb, axis=-1)
+            int_white = float(np.mean((int_luma > 0.80) & (int_sat < 0.15)))
+            int_q = np.clip((int_rgb * 15.0).round(), 0, 15).astype(np.uint8)
+            int_packed = (int_q[:, 0].astype(np.int32) << 8) | (int_q[:, 1].astype(np.int32) << 4) | int_q[:, 2].astype(np.int32)
+            if int_white >= 0.50 and int(np.unique(int_packed).size) <= 180:
+                return ("scan_or_diagram", mean_y_wcag)
+
     # Guard already-dark opaque graphics or dark-mode scans (only when mostly opaque)
     if trans_frac < 0.15 and border_luma < 0.22 and mean_luma < 0.30:
         return ("already_dark", mean_y_wcag)
@@ -196,7 +211,128 @@ def _normalize_scan_paper_rgb(pil_rgb: Image.Image) -> Image.Image:
     return Image.fromarray(out, mode="RGB")
 
 
-def adapt_scan_or_diagram_pil(pil_img: Image.Image, theme: Theme, is_scan_like: bool = False) -> Image.Image:
+def _clean_scan_dark_margins(pil_rgb: Image.Image) -> Image.Image:
+    """Clean black scanner-lid fringes in outer <= 3.5% margins when interior is bright paper."""
+    w, h = pil_rgb.size
+    if min(w, h) < 200:
+        return pil_rgb
+    sample = _resized_rgba_sample(pil_rgb, 320)[..., :3]
+    sh, sw = sample.shape[:2]
+    if min(sh, sw) < 32:
+        return pil_rgb
+
+    s_luma = _luma_709(sample)
+    s_sat = np.max(sample, axis=-1) - np.min(sample, axis=-1)
+
+    def check_edge(out_slice: tuple, in_slice: tuple) -> Optional[np.ndarray]:
+        ol = s_luma[out_slice]
+        il = s_luma[in_slice]
+        isat = s_sat[in_slice]
+        if ol.size == 0 or il.size == 0:
+            return None
+        if float(np.median(ol)) < 0.28 and float(np.median(il)) > 0.72 and float(np.median(isat)) < 0.14:
+            p_rgb = np.median(sample[in_slice], axis=(0, 1))
+            return np.clip(np.round(p_rgb * 255.0), 0, 255).astype(np.float32)
+        return None
+
+    dy_out = max(2, int(round(0.035 * sh)))
+    dy_in0 = max(dy_out + 1, int(round(0.045 * sh)))
+    dy_in1 = max(dy_in0 + 2, int(round(0.11 * sh)))
+    dx_out = max(2, int(round(0.035 * sw)))
+    dx_in0 = max(dx_out + 1, int(round(0.045 * sw)))
+    dx_in1 = max(dx_in0 + 2, int(round(0.11 * sw)))
+
+    top_fill = check_edge((slice(0, dy_out), slice(None)), (slice(dy_in0, dy_in1), slice(dx_in0, -dx_in0 or None)))
+    bot_fill = check_edge((slice(sh - dy_out, sh), slice(None)), (slice(sh - dy_in1, sh - dy_in0), slice(dx_in0, -dx_in0 or None)))
+    left_fill = check_edge((slice(None), slice(0, dx_out)), (slice(dy_in0, -dy_in0 or None), slice(dx_in0, dx_in1)))
+    right_fill = check_edge((slice(None), slice(sw - dx_out, sw)), (slice(dy_in0, -dy_in0 or None), slice(sw - dx_in1, sw - dx_in0)))
+
+    if top_fill is None and bot_fill is None and left_fill is None and right_fill is None:
+        return pil_rgb
+
+    src = np.asarray(pil_rgb, dtype=np.uint8)
+    out = src.copy()
+    strip_rows = 256
+    my = max(2, int(round(0.035 * h)))
+    mx = max(2, int(round(0.035 * w)))
+    fy = max(1, int(round(0.006 * h)))
+    fx = max(1, int(round(0.006 * w)))
+
+    def clean_strip(y0: int, y1: int) -> None:
+        chunk = out[y0:y1].astype(np.float32)
+        cluma = (0.2126 * chunk[..., 0] + 0.7152 * chunk[..., 1] + 0.0722 * chunk[..., 2]) / 255.0
+        dark = cluma < 0.35
+
+        if top_fill is not None and y0 < my:
+            ey = min(y1, my) - y0
+            ys = np.arange(y0, y0 + ey, dtype=np.float32)[:, None]
+            alpha = np.where(ys < (my - fy), 1.0, np.clip((my - ys) / max(1.0, float(fy)), 0.0, 1.0))[..., None]
+            m = dark[:ey, :, None]
+            chunk[:ey] = np.where(m, chunk[:ey] * (1.0 - alpha) + top_fill * alpha, chunk[:ey])
+        if bot_fill is not None and y1 > (h - my):
+            sy = max(0, (h - my) - y0)
+            ys = np.arange(y0 + sy, y1, dtype=np.float32)[:, None]
+            alpha = np.where(ys >= (h - my + fy), 1.0, np.clip((ys - (h - my)) / max(1.0, float(fy)), 0.0, 1.0))[..., None]
+            m = dark[sy:, :, None]
+            chunk[sy:] = np.where(m, chunk[sy:] * (1.0 - alpha) + bot_fill * alpha, chunk[sy:])
+        if left_fill is not None:
+            xs = np.arange(0, mx, dtype=np.float32)[None, :]
+            alpha = np.where(xs < (mx - fx), 1.0, np.clip((mx - xs) / max(1.0, float(fx)), 0.0, 1.0))[..., None]
+            m = dark[:, :mx, None]
+            chunk[:, :mx] = np.where(m, chunk[:, :mx] * (1.0 - alpha) + left_fill * alpha, chunk[:, :mx])
+        if right_fill is not None:
+            xs = np.arange(w - mx, w, dtype=np.float32)[None, :]
+            alpha = np.where(xs >= (w - mx + fx), 1.0, np.clip((xs - (w - mx)) / max(1.0, float(fx)), 0.0, 1.0))[..., None]
+            m = dark[:, w - mx:, None]
+            chunk[:, w - mx:] = np.where(m, chunk[:, w - mx:] * (1.0 - alpha) + right_fill * alpha, chunk[:, w - mx:])
+
+        out[y0:y1] = np.clip(np.round(chunk), 0, 255).astype(np.uint8)
+
+    for y0 in range(0, h, strip_rows):
+        y1 = min(h, y0 + strip_rows)
+        if (left_fill is not None) or (right_fill is not None) or (top_fill is not None and y0 < my) or (bot_fill is not None and y1 > (h - my)):
+            clean_strip(y0, y1)
+    return Image.fromarray(out, mode="RGB")
+
+
+def _boost_faded_scan_contrast(pil_rgb: Image.Image) -> Image.Image:
+    """Gently lift washed-out monochrome scan ink via a C-speed 256-entry point LUT."""
+    sample = _resized_rgba_sample(pil_rgb, 320)[..., :3]
+    sh, sw = sample.shape[:2]
+    if min(sh, sw) < 32:
+        return pil_rgb
+    my = max(1, int(round(0.04 * sh)))
+    mx = max(1, int(round(0.04 * sw)))
+    interior = sample[my:-my, mx:-mx]
+    if interior.size == 0:
+        return pil_rgb
+
+    luma = _luma_709(interior)
+    sat = np.max(interior, axis=-1) - np.min(interior, axis=-1)
+    paper_p85 = float(np.percentile(luma, 85))
+    sat_p92 = float(np.percentile(sat, 92))
+    dark_frac = float(np.mean(luma < 0.50))
+    ink_p02 = float(np.percentile(luma, 2))
+
+    if not (paper_p85 >= 0.72 and sat_p92 < 0.14 and dark_frac >= 0.015 and 0.18 <= ink_p02 <= 0.42):
+        return pil_rgb
+
+    gain = min(1.60, (0.95 - 0.04) / max(0.25, paper_p85 - ink_p02 + 0.03))
+    if gain <= 1.05:
+        return pil_rgb
+
+    x = np.arange(256, dtype=np.float32) / 255.0
+    y = np.clip(0.95 - gain * (paper_p85 - x), 0.0, 1.0)
+    lut_1d = np.clip(np.round(y * 255.0), 0, 255).astype(np.uint8).tolist()
+    return pil_rgb.point(lut_1d * 3)
+
+
+def adapt_scan_or_diagram_pil(
+    pil_img: Image.Image,
+    theme: Theme,
+    is_scan_like: bool = False,
+    enhance_scan: bool = False,
+) -> Image.Image:
     """Map light-background scan or diagram into dark theme via C 3D LUT while keeping alpha."""
     has_alpha = pil_img.mode in ("RGBA", "LA") or ("transparency" in pil_img.info)
     alpha_band: Optional[Image.Image] = None
@@ -210,8 +346,12 @@ def adapt_scan_or_diagram_pil(pil_img: Image.Image, theme: Theme, is_scan_like: 
         rgb_pil = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
 
     w, h = rgb_pil.size
+    if enhance_scan and is_scan_like and w * h <= 24_000_000:
+        rgb_pil = _clean_scan_dark_margins(rgb_pil)
     if is_scan_like or (min(w, h) >= 700 and w * h <= 16_000_000):
         rgb_pil = _normalize_scan_paper_rgb(rgb_pil)
+    if enhance_scan and is_scan_like and w * h <= 24_000_000:
+        rgb_pil = _boost_faded_scan_contrast(rgb_pil)
 
     out_rgb = rgb_pil.filter(_build_pil_lut(theme.name))
 

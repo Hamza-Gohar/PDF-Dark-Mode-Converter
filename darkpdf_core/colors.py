@@ -42,6 +42,11 @@ class Theme:
     border: RGB
     watermark_tint: RGB
     chroma_cap: float = 0.105
+    heading_h1: RGB = (0.886, 0.745, 0.455)
+    heading_h2: RGB = (0.490, 0.722, 0.910)
+    heading_h3: RGB = (0.580, 0.796, 0.659)
+    link_ink: RGB = (0.447, 0.722, 0.918)
+    accent_rule: RGB = (0.482, 0.420, 0.290)
 
 
 THEMES: Dict[str, Theme] = {
@@ -56,6 +61,11 @@ THEMES: Dict[str, Theme] = {
         surface_tinted_L=0.300,
         border=hex_to_rgb("#3F4654"),
         watermark_tint=hex_to_rgb("#6E7787"),
+        heading_h1=hex_to_rgb("#E2BE74"),
+        heading_h2=hex_to_rgb("#7DB8E8"),
+        heading_h3=hex_to_rgb("#94CBA8"),
+        link_ink=hex_to_rgb("#72B8EA"),
+        accent_rule=hex_to_rgb("#7B6B4A"),
     ),
     "sepia-night": Theme(
         name="sepia-night",
@@ -68,6 +78,11 @@ THEMES: Dict[str, Theme] = {
         surface_tinted_L=0.300,
         border=hex_to_rgb("#453E36"),
         watermark_tint=hex_to_rgb("#7A7063"),
+        heading_h1=hex_to_rgb("#E4BD6C"),
+        heading_h2=hex_to_rgb("#D89C74"),
+        heading_h3=hex_to_rgb("#A7BF82"),
+        link_ink=hex_to_rgb("#8BB8A2"),
+        accent_rule=hex_to_rgb("#7E6A47"),
     ),
     "midnight-slate": Theme(
         name="midnight-slate",
@@ -80,6 +95,11 @@ THEMES: Dict[str, Theme] = {
         surface_tinted_L=0.290,
         border=hex_to_rgb("#384256"),
         watermark_tint=hex_to_rgb("#65728A"),
+        heading_h1=hex_to_rgb("#DFC07C"),
+        heading_h2=hex_to_rgb("#7FC1EA"),
+        heading_h3=hex_to_rgb("#96CBB8"),
+        link_ink=hex_to_rgb("#74C2F0"),
+        accent_rule=hex_to_rgb("#6F6854"),
     ),
     "oled-soft": Theme(
         name="oled-soft",
@@ -92,6 +112,11 @@ THEMES: Dict[str, Theme] = {
         surface_tinted_L=0.255,
         border=hex_to_rgb("#333842"),
         watermark_tint=hex_to_rgb("#5B616E"),
+        heading_h1=hex_to_rgb("#DBB870"),
+        heading_h2=hex_to_rgb("#7AB3E0"),
+        heading_h3=hex_to_rgb("#8EC2A0"),
+        link_ink=hex_to_rgb("#6EB0DE"),
+        accent_rule=hex_to_rgb("#6E5F42"),
     ),
 }
 
@@ -224,15 +249,16 @@ def lerp_oklab(rgb1: RGB, rgb2: RGB, t: float) -> RGB:
     return (float(out[0]), float(out[1]), float(out[2]))
 
 
-def ensure_contrast(fg: RGB, surf_bg: RGB, min_cr: float, fallback_ink: RGB) -> RGB:
+def ensure_contrast(fg: RGB, surf_bg: RGB, min_cr: float, fallback_ink: RGB, max_L: float = 0.94) -> RGB:
     """Lift foreground lightness at fixed hue until wcag_contrast(fg, surf_bg) >= min_cr."""
     if wcag_contrast(fg, surf_bg) >= min_cr:
         return fg
     L, C, h = rgb_to_oklch_scalar(fg)
     bg_L, _, _ = rgb_to_oklch_scalar(surf_bg)
-    # If underlying surface is unusually bright, darken instead; for dark surfaces lift toward 0.94.
+    # If underlying surface is unusually bright, darken instead; for dark surfaces lift toward max_L.
     if bg_L < 0.55:
-        lo, hi = L, 0.94
+        hi = max(L, max_L)
+        lo = L
         best = oklch_to_rgb_scalar(hi, C, h)
         if wcag_contrast(best, surf_bg) >= min_cr:
             for _ in range(14):

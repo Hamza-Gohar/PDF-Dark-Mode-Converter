@@ -176,6 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=220,
         help="Rendering DPI for PDF raster mode/fallback (default: 220).",
     )
+    parser.add_argument(
+        "--enhance",
+        default="auto",
+        choices=["auto", "always", "off"],
+        help="Adaptive heading hierarchy, safe boldness, bookmarks & links for flat PDFs (default: auto).",
+    )
     parser.add_argument("--out", type=Path, default=None, help="Explicit output file path (single input only).")
     parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write converted files into.")
     parser.add_argument("--password", default=None, help="Password for encrypted PDFs.")
@@ -349,6 +355,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mode=args.mode,
             watermarks=args.watermarks,
             raster_dpi=args.dpi,
+            enhance=args.enhance,
         )
 
         pw = args.password
@@ -375,11 +382,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             reporter.clear()
             converted_paths.append(out_path)
             if not args.quiet:
+                extra_parts = []
+                if stats.get("pages_enhanced", 0):
+                    extra_parts.append(f"enhanced={stats['pages_enhanced']}")
+                if stats.get("outlines_added", 0):
+                    extra_parts.append(f"bookmarks={stats['outlines_added']}")
+                if stats.get("links_added", 0):
+                    extra_parts.append(f"links={stats['links_added']}")
+                extra_str = (", " + ", ".join(extra_parts)) if extra_parts else ""
                 print(
                     f"[ok] {inp.name} -> {out_path.name} "
                     f"(pages={stats['pages']}, vector={stats['vector_pages']}, "
                     f"raster={stats['raster_pages']}, skipped_dark={stats['skipped_dark']}, "
-                    f"watermarks_dimmed={stats['watermarks_dimmed']}, theme={chosen_theme})",
+                    f"watermarks_dimmed={stats['watermarks_dimmed']}{extra_str}, theme={chosen_theme})",
                     flush=True,
                 )
         except pikepdf.PasswordError:

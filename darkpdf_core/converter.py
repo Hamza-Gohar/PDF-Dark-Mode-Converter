@@ -16,7 +16,15 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pikepdf import ContentStreamInlineImage, ContentStreamInstruction, Name, Operator, PdfImage
 
-from .colors import RGB, Theme, get_theme, map_color, rgb_to_hex, wcag_luminance
+from .colors import RGB, Theme, ensure_contrast, get_theme, map_color, rgb_to_hex, rgb_to_oklch_scalar, wcag_luminance
+from .enhancer import (
+    DocumentEnhancePlan,
+    PageEnhancePlan,
+    PageGeometryMeta,
+    analyze_document_enhancement,
+    apply_outlines_to_pdf,
+    inject_page_links,
+)
 from .images import (
     adapt_photo_pil,
     adapt_scan_or_diagram_pil,
@@ -174,6 +182,7 @@ class GState:
     tl: float = 0.0
     tm: Matrix = IDENTITY
     tlm: Matrix = IDENTITY
+    font_is_type3: bool = False
 
     def clone(self) -> "GState":
         return GState(
@@ -192,6 +201,7 @@ class GState:
             tl=self.tl,
             tm=self.tm,
             tlm=self.tlm,
+            font_is_type3=self.font_is_type3,
         )
 
 
@@ -320,6 +330,12 @@ class PageAnalysis:
     visible_text_ops: int
     total_path_ops: int
     max_single_img_coverage: float
+    crop: BBox = (0.0, 0.0, 612.0, 792.0)
+    rotate: int = 0
+    has_styled_card_surface: bool = False
+    existing_rule_bboxes: List[BBox] = field(default_factory=list)
+    existing_obstacle_bboxes: List[BBox] = field(default_factory=list)
+    existing_link_rects: List[BBox] = field(default_factory=list)
 
 
 class DarkModeConverter:
@@ -331,11 +347,15 @@ class DarkModeConverter:
         mode: str = "auto",
         watermarks: str = "dim",
         raster_dpi: int = 220,
+        enhance: str = "auto",
     ) -> None:
+        if enhance not in ("auto", "always", "off"):
+            raise ValueError(f"Unknown enhance mode '{enhance}'. Choose from: auto, always, off")
         self.theme: Theme = get_theme(theme_name)
         self.mode = mode
         self.watermarks = watermarks
         self.raster_dpi = raster_dpi
+        self.enhance = enhance
         self._watermark_objgens: set = set()
         self._image_cache = _LRUCache(maxsize=32)
         self._form_cache = _LRUCache(maxsize=32)
@@ -363,7 +383,16 @@ class DarkModeConverter:
         """Convert input_path PDF and write atomically to output_path."""
         self._reset_caches()
         tmp_path = output_path.with_suffix(".tmp.pdf")
-        stats = {"pages": 0, "vector_pages": 0, "raster_pages": 0, "skipped_dark": 0, "watermarks_dimmed": 0}
+        stats: Dict[str, Any] = {
+            "pages": 0,
+            "vector_pages": 0,
+            "raster_pages": 0,
+            "skipped_dark": 0,
+            "watermarks_dimmed": 0,
+            "pages_enhanced": 0,
+            "outlines_added": 0,
+            "links_added": 0,
+        }
         pdfium_doc: Optional[pdfium.PdfDocument] = None
 
         try:
@@ -383,33 +412,85 @@ class DarkModeConverter:
                     self._prescan_watermarks(pdf)
                     stats["watermarks_dimmed"] = len(self._watermark_objgens)
 
+                analyses = [self._analyze_page(page, idx) for idx, page in enumerate(pdf.pages)]
+
+                enhance_plan = DocumentEnhancePlan(False, False, False, "disabled")
+                if self.enhance != "off" and not all(a.is_already_dark for a in analyses):
+                    try:
+                        pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
+                    except Exception:
+                        pdfium_doc = None
+                    if pdfium_doc is not None:
+                        metas = [
+                            PageGeometryMeta(
+                                page_idx=idx,
+                                is_already_dark=a.is_already_dark,
+                                crop=a.crop,
+                                rotate=a.rotate,
+                                max_single_img_coverage=a.max_single_img_coverage,
+                                has_styled_card_surface=a.has_styled_card_surface,
+                                existing_rule_bboxes=a.existing_rule_bboxes,
+                                existing_obstacle_bboxes=a.existing_obstacle_bboxes,
+                                existing_link_rects=a.existing_link_rects,
+                            )
+                            for idx, a in enumerate(analyses)
+                        ]
+                        enhance_plan = analyze_document_enhancement(
+                            pdf=pdf,
+                            pdfium_doc=pdfium_doc,
+                            metas=metas,
+                            enhance_mode=self.enhance,
+                            progress_callback=progress_callback,
+                        )
+
                 if progress_callback is not None:
                     progress_callback(ProgressUpdate("Converting", 0, total_pages))
 
                 for page_idx, page in enumerate(pdf.pages):
+                    analysis = analyses[page_idx]
+                    page_plan = enhance_plan.pages.get(page_idx)
                     if self.mode == "raster":
-                        if self._is_page_already_dark(page):
+                        if analysis.is_already_dark:
                             stats["skipped_dark"] += 1
                         else:
                             if pdfium_doc is None:
                                 pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
-                            self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx)
+                            self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx, analysis)
                             stats["raster_pages"] += 1
+                            if page_plan and page_plan.links:
+                                stats["links_added"] += inject_page_links(
+                                    pdf, page, page_plan.links, is_raster_rotated=(analysis.rotate != 0)
+                                )
                     else:
-                        analysis = self._analyze_page(page)
                         if analysis.is_already_dark:
                             stats["skipped_dark"] += 1
                         elif self.mode == "auto" and analysis.has_unsupported_complex:
                             if pdfium_doc is None:
                                 pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
-                            self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx)
+                            self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx, analysis)
                             stats["raster_pages"] += 1
+                            if page_plan and page_plan.links:
+                                stats["links_added"] += inject_page_links(
+                                    pdf, page, page_plan.links, is_raster_rotated=(analysis.rotate != 0)
+                                )
                         else:
-                            self._convert_vector_page(pdf, page)
+                            self._convert_vector_page(pdf, page, page_idx, page_plan)
                             stats["vector_pages"] += 1
+                            if page_plan:
+                                if page_plan.apply_visual and (
+                                    page_plan.headings or any(l.draw_underline or l.tint_run for l in page_plan.links)
+                                ):
+                                    stats["pages_enhanced"] += 1
+                                if page_plan.links:
+                                    stats["links_added"] += inject_page_links(
+                                        pdf, page, page_plan.links, is_raster_rotated=False
+                                    )
 
                     if progress_callback is not None:
                         progress_callback(ProgressUpdate("Converting", page_idx + 1, total_pages))
+
+                if enhance_plan.apply_outlines and enhance_plan.outline_items:
+                    stats["outlines_added"] = apply_outlines_to_pdf(pdf, enhance_plan.outline_items)
 
                 if progress_callback is not None:
                     progress_callback(ProgressUpdate("Saving PDF", 0, None))
@@ -592,11 +673,12 @@ class DarkModeConverter:
     def _is_page_already_dark(self, page: pikepdf.Page) -> bool:
         return self._analyze_page(page).is_already_dark
 
-    def _analyze_page(self, page: pikepdf.Page) -> PageAnalysis:
-        """Inspect page and nested Form XObjects for already-dark guards & unsupported features."""
+    def _analyze_page(self, page: pikepdf.Page, page_idx: int = 0) -> PageAnalysis:
+        """Inspect page and nested Form XObjects for already-dark guards, complex ops, & rules."""
         crop, _ = _get_page_boxes(page)
         crop_area = max(1.0, _bbox_area(crop))
         page_res = _effective_resources(page)
+        page_rot = int(page.get("/Rotate", 0)) % 360
 
         visible_text_ops = 0
         total_path_ops = 0
@@ -605,6 +687,18 @@ class DarkModeConverter:
         fullpage_fills_seen = 0
         max_img_cov = 0.0
         large_img_dark = False
+        has_styled_card_surface = False
+        existing_rule_bboxes: List[BBox] = []
+        existing_obstacle_bboxes: List[BBox] = []
+        existing_link_rects: List[BBox] = []
+
+        annots = page.get("/Annots")
+        if isinstance(annots, pikepdf.Array):
+            for annot in annots:
+                if isinstance(annot, pikepdf.Dictionary) and str(annot.get("/Subtype", "")) == "/Link":
+                    rect = annot.get("/Rect")
+                    if rect and len(rect) >= 4:
+                        existing_link_rects.append(_norm_box(rect))
 
         # Check Type 3 fonts: uncolored d1 is safe; d0 with internal colors routes to raster fallback
         fonts = page_res.get("/Font") if page_res else None
@@ -631,22 +725,43 @@ class DarkModeConverter:
             res: Optional[pikepdf.Dictionary],
             parent_res: Optional[pikepdf.Dictionary],
             init_ctm: Matrix,
+            init_clip: BBox,
             visited: set,
         ) -> None:
             nonlocal visible_text_ops, total_path_ops, has_complex
             nonlocal last_fullpage_fill_dark, fullpage_fills_seen, max_img_cov, large_img_dark
+            nonlocal has_styled_card_surface
 
             xobjs = (res.get("/XObject") if res else None) or (parent_res.get("/XObject") if parent_res else None)
             sh_map = (res.get("/Shading") if res else None) or (parent_res.get("/Shading") if parent_res else None)
             pat_map = (res.get("/Pattern") if res else None) or (parent_res.get("/Pattern") if parent_res else None)
             ctm_stack: List[Matrix] = []
+            clip_stack: List[BBox] = []
             fill_stack: List[Optional[RGB]] = []
             cs_stack: List[ColorSpec] = []
+            lw_stack: List[float] = []
             ctm = init_ctm
+            clip_bbox = init_clip
             fill_cs = ColorSpec("DeviceGray", 1)
             raw_fill: Optional[RGB] = (0.0, 0.0, 0.0)
+            line_width = 1.0
             tr = 0
+            in_text = False
             pts: List[Tuple[float, float]] = []
+            segs: List[Segment] = []
+            cur_pt: Tuple[float, float] = (0.0, 0.0)
+            subpath_start: Tuple[float, float] = (0.0, 0.0)
+            subpath_count = 0
+            has_curves = False
+            pending_clip = False
+
+            def reset_path() -> None:
+                nonlocal pts, segs, subpath_count, has_curves, pending_clip
+                pts = []
+                segs = []
+                subpath_count = 0
+                has_curves = False
+                pending_clip = False
 
             for inst in insts:
                 if isinstance(inst, ContentStreamInlineImage):
@@ -656,14 +771,20 @@ class DarkModeConverter:
 
                 if op == "q":
                     ctm_stack.append(ctm)
+                    clip_stack.append(clip_bbox)
                     fill_stack.append(raw_fill)
                     cs_stack.append(fill_cs)
+                    lw_stack.append(line_width)
                 elif op == "Q" and ctm_stack:
                     ctm = ctm_stack.pop()
+                    clip_bbox = clip_stack.pop()
                     raw_fill = fill_stack.pop()
                     fill_cs = cs_stack.pop()
+                    line_width = lw_stack.pop()
                 elif op == "cm" and len(args) == 6:
                     ctm = _mat_mul(tuple(float(v) for v in args), ctm)  # type: ignore
+                elif op == "w" and args:
+                    line_width = float(args[0])
                 elif op == "cs" and args:
                     fill_cs = _resolve_colorspace(args[0], res)
                 elif op == "g" and args:
@@ -690,61 +811,176 @@ class DarkModeConverter:
                 elif op == "sh":
                     if not (args and sh_map and args[0] in sh_map and self._is_simple_2stop_shading(sh_map[args[0]], res)):
                         has_complex = True
+                elif op == "BT":
+                    in_text = True
+                elif op == "ET":
+                    in_text = False
                 elif op == "Tr" and args:
                     tr = int(args[0])
                 elif op in ("Tj", "TJ", "'", '"'):
                     if tr != 3:
                         visible_text_ops += 1
                 elif op == "m" and len(args) >= 2:
-                    pts = [(float(args[0]), float(args[1]))]
+                    cur_pt = (float(args[0]), float(args[1]))
+                    subpath_start = cur_pt
+                    subpath_count += 1
+                    pts.append(cur_pt)
                 elif op == "l" and len(args) >= 2:
-                    pts.append((float(args[0]), float(args[1])))
+                    nxt = (float(args[0]), float(args[1]))
+                    segs.append((cur_pt, nxt))
+                    cur_pt = nxt
+                    pts.append(cur_pt)
                 elif op == "c" and len(args) >= 6:
-                    pts.extend([(float(args[0]), float(args[1])), (float(args[2]), float(args[3])), (float(args[4]), float(args[5]))])
+                    has_curves = True
+                    p1, p2, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3])), (float(args[4]), float(args[5]))
+                    pts.extend([p1, p2, p3])
+                    cur_pt = p3
+                elif op == "v" and len(args) >= 4:
+                    has_curves = True
+                    p2, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
+                    pts.extend([cur_pt, p2, p3])
+                    cur_pt = p3
+                elif op == "y" and len(args) >= 4:
+                    has_curves = True
+                    p1, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
+                    pts.extend([p1, p3])
+                    cur_pt = p3
                 elif op == "re" and len(args) >= 4:
                     x, y, w, h = float(args[0]), float(args[1]), float(args[2]), float(args[3])
-                    pts.extend([(x, y), (x + w, y + h)])
-                elif op in ("f", "F", "f*", "B", "B*", "b", "b*"):
+                    subpath_count += 1
+                    p00, p10, p11, p01 = (x, y), (x + w, y), (x + w, y + h), (x, y + h)
+                    segs.extend([(p00, p10), (p10, p11), (p11, p01), (p01, p00)])
+                    pts.extend([p00, p10, p11, p01])
+                    cur_pt = p00
+                    subpath_start = p00
+                elif op == "h":
+                    if cur_pt != subpath_start:
+                        segs.append((cur_pt, subpath_start))
+                    cur_pt = subpath_start
+                elif op in ("W", "W*"):
+                    pending_clip = True
+                elif op == "n":
+                    if pending_clip and pts:
+                        clip_bbox = _intersect_bbox(clip_bbox, _xf_bbox(pts, ctm))
+                    reset_path()
+                elif op in ("f", "F", "f*", "S", "s", "B", "B*", "b", "b*"):
                     total_path_ops += 1
-                    if fullpage_fills_seen < 15 and pts:
-                        bbox = _intersect_bbox(_xf_bbox(pts, ctm), crop)
-                        if _bbox_area(bbox) >= 0.70 * crop_area and raw_fill is not None:
+                    if op in ("s", "b", "b*") and cur_pt != subpath_start:
+                        segs.append((cur_pt, subpath_start))
+                    if pending_clip and pts:
+                        clip_bbox = _intersect_bbox(clip_bbox, _xf_bbox(pts, ctm))
+                    if pts:
+                        raw_bbox = _xf_bbox(pts, ctm)
+                        bbox = _intersect_bbox(raw_bbox, clip_bbox)
+                        pw = bbox[2] - bbox[0]
+                        ph = bbox[3] - bbox[1]
+                        area = pw * ph
+                        does_fill = op in ("f", "F", "f*", "B", "B*", "b", "b*")
+                        does_stroke = op in ("S", "s", "B", "B*", "b", "b*")
+
+                        if fullpage_fills_seen < 15 and does_fill and area >= 0.70 * crop_area and raw_fill is not None:
                             fullpage_fills_seen += 1
                             last_fullpage_fill_dark = wcag_luminance(raw_fill) < 0.08
-                    pts = []
-                elif op in ("S", "s", "n"):
-                    if op != "n":
-                        total_path_ops += 1
-                    pts = []
+
+                        if self.enhance != "off":
+                            is_thin_ortho = (
+                                (not has_curves)
+                                and subpath_count <= 2
+                                and len(pts) <= 10
+                                and min(pw, ph) <= 2.5
+                                and max(pw, ph) >= 12.0
+                                and area < 400.0
+                            )
+                            is_vector_glyph_run = (subpath_count > 4) or (area < 400.0 and has_curves and len(pts) > 24)
+                            is_surface = (not is_vector_glyph_run) and (
+                                (area >= 400.0) or ((not has_curves) and min(pw, ph) >= 6.0 and area >= 120.0)
+                            )
+                            if does_fill and raw_fill is not None:
+                                orig_y = wcag_luminance(raw_fill)
+                                if not (area >= 0.65 * crop_area and orig_y > 0.80):
+                                    if is_thin_ortho and orig_y < 0.92:
+                                        existing_rule_bboxes.append(
+                                            (bbox[0] - 0.5, bbox[1] - 0.5, bbox[2] + 0.5, bbox[3] + 0.5)
+                                        )
+                                    elif is_surface and orig_y < 0.92:
+                                        existing_obstacle_bboxes.append(bbox)
+                                        if 0.02 * crop_area <= area < 0.65 * crop_area:
+                                            if orig_y < 0.72:
+                                                has_styled_card_surface = True
+                                            else:
+                                                _, c_in, _ = rgb_to_oklch_scalar(raw_fill)
+                                                if c_in >= 0.018:
+                                                    has_styled_card_surface = True
+                                    elif (not is_thin_ortho) and (not is_vector_glyph_run) and area >= 4.0:
+                                        existing_obstacle_bboxes.append(bbox)
+
+                            if does_stroke:
+                                ctm_scale = 0.5 * (math.hypot(ctm[0], ctm[1]) + math.hypot(ctm[2], ctm[3]))
+                                page_lw = line_width * ctm_scale
+                                pad_lw = max(0.5, 0.5 * page_lw)
+                                stroke_box = _intersect_bbox(
+                                    (raw_bbox[0] - pad_lw, raw_bbox[1] - pad_lw, raw_bbox[2] + pad_lw, raw_bbox[3] + pad_lw),
+                                    clip_bbox,
+                                )
+                                s_pw = stroke_box[2] - stroke_box[0]
+                                s_ph = stroke_box[3] - stroke_box[1]
+                                all_hv = bool(segs) and all(
+                                    (abs(x1 - x0) <= 0.6 or abs(y1 - y0) <= 0.6)
+                                    for (x0, y0), (x1, y1) in ((_xf_pt(p0[0], p0[1], ctm), _xf_pt(p1[0], p1[1], ctm)) for p0, p1 in segs)
+                                )
+                                if (not in_text) and (not has_curves) and all_hv and page_lw <= 3.0 and max(s_pw, s_ph) >= 12.0:
+                                    for p0, p1 in segs:
+                                        sp0 = _xf_pt(p0[0], p0[1], ctm)
+                                        sp1 = _xf_pt(p1[0], p1[1], ctm)
+                                        seg_raw = (
+                                            min(sp0[0], sp1[0]) - pad_lw,
+                                            min(sp0[1], sp1[1]) - pad_lw,
+                                            max(sp0[0], sp1[0]) + pad_lw,
+                                            max(sp0[1], sp1[1]) + pad_lw,
+                                        )
+                                        seg_box = _intersect_bbox(seg_raw, clip_bbox)
+                                        if _bbox_area(seg_box) > 0.0:
+                                            existing_rule_bboxes.append(seg_box)
+                                else:
+                                    if _bbox_area(stroke_box) >= 4.0:
+                                        existing_obstacle_bboxes.append(stroke_box)
+                    reset_path()
                 elif op == "Do" and args and xobjs and args[0] in xobjs:
                     xobj = xobjs[args[0]]
                     sub = xobj.get("/Subtype")
                     if sub == Name.Image:
-                        bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], ctm), crop)
+                        bbox = _intersect_bbox(_xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], ctm), clip_bbox)
                         cov = _bbox_area(bbox) / crop_area
                         max_img_cov = max(max_img_cov, cov)
-                        if cov >= 0.70 and xobj.objgen not in self._watermark_objgens:
-                            try:
-                                kind, _ = classify_pil_image(PdfImage(xobj).as_pil_image())
-                                if kind == "already_dark":
-                                    large_img_dark = True
-                            except Exception:
-                                pass
+                        if xobj.objgen not in self._watermark_objgens:
+                            if self.enhance != "off" and cov < 0.70 and _bbox_area(bbox) > 4.0:
+                                existing_obstacle_bboxes.append(bbox)
+                            if cov >= 0.70:
+                                try:
+                                    kind, _ = classify_pil_image(PdfImage(xobj).as_pil_image())
+                                    if kind == "already_dark":
+                                        large_img_dark = True
+                                except Exception:
+                                    pass
                     elif sub == Name.Form and xobj.objgen not in visited:
                         visited.add(xobj.objgen)
                         try:
                             fm = tuple(float(v) for v in xobj.get("/Matrix", IDENTITY))
+                            eff_ctm = _mat_mul(fm, ctm)  # type: ignore
+                            fb = [float(v) for v in xobj.get("/BBox", [0, 0, 612, 792])]
+                            f_pts = [(fb[0], fb[1]), (fb[2], fb[1]), (fb[2], fb[3]), (fb[0], fb[3])]
+                            form_clip = _intersect_bbox(_xf_bbox(f_pts, eff_ctm), clip_bbox)
                             f_res = xobj.get("/Resources") or res
-                            walk(pikepdf.parse_content_stream(xobj), f_res, res or parent_res, _mat_mul(fm, ctm), visited)  # type: ignore
+                            walk(pikepdf.parse_content_stream(xobj), f_res, res or parent_res, eff_ctm, form_clip, visited)
                         except Exception:
                             pass
                         visited.discard(xobj.objgen)
 
         try:
             top_insts = pikepdf.parse_content_stream(page)
-            walk(top_insts, page_res, page_res, IDENTITY, set())
+            walk(top_insts, page_res, page_res, IDENTITY, crop, set())
         except Exception:
-            return PageAnalysis(False, True, 0, 0, 0.0)
+            return PageAnalysis(False, True, 0, 0, 0.0, crop=crop, rotate=page_rot)
 
         is_dark = last_fullpage_fill_dark or (large_img_dark and visible_text_ops == 0)
         return PageAnalysis(
@@ -753,10 +989,21 @@ class DarkModeConverter:
             visible_text_ops=visible_text_ops,
             total_path_ops=total_path_ops,
             max_single_img_coverage=max_img_cov,
+            crop=crop,
+            rotate=page_rot,
+            has_styled_card_surface=has_styled_card_surface,
+            existing_rule_bboxes=existing_rule_bboxes,
+            existing_obstacle_bboxes=existing_obstacle_bboxes,
+            existing_link_rects=existing_link_rects,
         )
 
     def _convert_page_via_raster(
-        self, pdf: pikepdf.Pdf, page: pikepdf.Page, pdfium_doc: pdfium.PdfDocument, page_idx: int
+        self,
+        pdf: pikepdf.Pdf,
+        page: pikepdf.Page,
+        pdfium_doc: pdfium.PdfDocument,
+        page_idx: int,
+        analysis: Optional[PageAnalysis] = None,
     ) -> None:
         """Render a complex/raster-mode page in-process via pypdfium2 and embed cleanly in pikepdf."""
         crop, union_box = _get_page_boxes(page)
@@ -766,8 +1013,15 @@ class DarkModeConverter:
         f_page = pdfium_doc[page_idx]
         bitmap = f_page.render(scale=self.raster_dpi / 72.0)
         pil_in = bitmap.to_pil()
-        pil_out = adapt_scan_or_diagram_pil(pil_in, self.theme, is_scan_like=True)
         bitmap.close()
+        f_page.close()
+        is_true_scan = (
+            self.enhance != "off"
+            and analysis is not None
+            and analysis.visible_text_ops == 0
+            and analysis.total_path_ops <= 20
+        )
+        pil_out = adapt_scan_or_diagram_pil(pil_in, self.theme, is_scan_like=True, enhance_scan=is_true_scan)
 
         img_xobj = make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=True, jpeg_quality=90)
         res = _clone_resource_dict(_effective_resources(page))
@@ -788,7 +1042,13 @@ class DarkModeConverter:
         ).encode("ascii")
         page[Name.Contents] = pdf.make_stream(stream_bytes)
 
-    def _convert_vector_page(self, pdf: pikepdf.Pdf, page: pikepdf.Page) -> None:
+    def _convert_vector_page(
+        self,
+        pdf: pikepdf.Pdf,
+        page: pikepdf.Page,
+        page_idx: int = 0,
+        page_plan: Optional[PageEnhancePlan] = None,
+    ) -> None:
         """Rewrite a PDF page content stream using deferred paint-time OKLab color mapping."""
         crop, union_box = _get_page_boxes(page)
         resources = _clone_resource_dict(_effective_resources(page))
@@ -826,10 +1086,44 @@ class DarkModeConverter:
             init_clip=union_box,
             crop_area=max(1.0, _bbox_area(crop)),
             surface_stack=surface_stack,
+            page_idx=page_idx,
+            page_plan=page_plan,
         )
+        # Isolate original stream transforms/clips inside outer q..Q so post-rules execute in identity space
+        out_insts.append(ContentStreamInstruction([], Operator("q")))
         out_insts.extend(processed)
         for _ in range(extra_q):
             out_insts.append(ContentStreamInstruction([], Operator("Q")))
+        out_insts.append(ContentStreamInstruction([], Operator("Q")))
+
+        if page_plan is not None and page_plan.apply_visual:
+            rule_insts: List[Any] = []
+            ar = self.theme.accent_rule
+            for hi in page_plan.headings:
+                if hi.draw_rule is not None and hi.rule_bbox is not None:
+                    rx0, ry0, rx1, ry1 = hi.rule_bbox
+                    rw = max(0.5, rx1 - rx0)
+                    rh = max(0.5, ry1 - ry0)
+                    rule_insts.extend([
+                        ContentStreamInstruction([_fmt(ar[0]), _fmt(ar[1]), _fmt(ar[2])], Operator("rg")),
+                        ContentStreamInstruction([_fmt(rx0), _fmt(ry0), _fmt(rw), _fmt(rh)], Operator("re")),
+                        ContentStreamInstruction([], Operator("f")),
+                    ])
+            lk = self.theme.link_ink
+            for lt in page_plan.links:
+                if lt.draw_underline and lt.underline_bbox is not None:
+                    ux0, uy0, ux1, uy1 = lt.underline_bbox
+                    uw = max(0.5, ux1 - ux0)
+                    uh = max(0.5, uy1 - uy0)
+                    rule_insts.extend([
+                        ContentStreamInstruction([_fmt(lk[0]), _fmt(lk[1]), _fmt(lk[2])], Operator("rg")),
+                        ContentStreamInstruction([_fmt(ux0), _fmt(uy0), _fmt(uw), _fmt(uh)], Operator("re")),
+                        ContentStreamInstruction([], Operator("f")),
+                    ])
+            if rule_insts:
+                out_insts.append(ContentStreamInstruction([], Operator("q")))
+                out_insts.extend(rule_insts)
+                out_insts.append(ContentStreamInstruction([], Operator("Q")))
 
         page[Name.Contents] = pdf.make_stream(pikepdf.unparse_content_stream(out_insts))
         self._adapt_annotations(pdf, page, resources, surface_stack)
@@ -936,10 +1230,22 @@ class DarkModeConverter:
         return surface_stack[0]
 
     def _get_or_adapt_image(
-        self, pdf: pikepdf.Pdf, xobj: pikepdf.Stream, is_wm: bool, container_orig_y: float = 1.0
+        self,
+        pdf: pikepdf.Pdf,
+        xobj: pikepdf.Stream,
+        is_wm: bool,
+        container_orig_y: float = 1.0,
+        enhance_scan: bool = False,
     ) -> Tuple[pikepdf.Stream, str, float, float]:
         """Adapt and cache Image XObject by (objgen, role, dark_container); returns (stream, kind, orig_Y, mean_ink)."""
-        role_key = "wm" if is_wm else ("dark" if container_orig_y < 0.35 else "normal")
+        if is_wm:
+            role_key = "wm"
+        elif container_orig_y < 0.35:
+            role_key = "dark"
+        elif enhance_scan:
+            role_key = "scan_enh"
+        else:
+            role_key = "normal"
         key = (xobj.objgen, role_key)
         cached = self._image_cache.get_item(key)
         if cached is not None:
@@ -956,7 +1262,9 @@ class DarkModeConverter:
             new_obj = pdf.make_indirect(make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=False))
         elif kind == "scan_or_diagram":
             is_scan = min(pil_img.width, pil_img.height) >= 900
-            pil_out = adapt_scan_or_diagram_pil(pil_img, self.theme, is_scan_like=is_scan)
+            pil_out = adapt_scan_or_diagram_pil(
+                pil_img, self.theme, is_scan_like=is_scan, enhance_scan=(enhance_scan and is_scan)
+            )
             prefer_jpg = is_scan and pil_out.mode == "RGB" and (pil_out.width * pil_out.height >= 1_200_000)
             new_obj = pdf.make_indirect(make_pdf_image_xobject(pdf, pil_out, prefer_jpeg=prefer_jpg))
             mean_ink = 1.0
@@ -1004,6 +1312,8 @@ class DarkModeConverter:
         crop_area: float,
         surface_stack: List[PaintedSurface],
         visited_forms: Optional[set] = None,
+        page_idx: int = 0,
+        page_plan: Optional[PageEnhancePlan] = None,
     ) -> Tuple[List[Any], int]:
         if visited_forms is None:
             visited_forms = set()
@@ -1255,6 +1565,17 @@ class DarkModeConverter:
             elif op == "ET":
                 in_text = False
                 out.append(inst)
+            elif op == "Tf" and args:
+                fname = args[0]
+                is_t3 = False
+                for fdict_src in (resources, parent_resources):
+                    if fdict_src and "/Font" in fdict_src and isinstance(fdict_src["/Font"], pikepdf.Dictionary):
+                        if fname in fdict_src["/Font"]:
+                            fobj = fdict_src["/Font"][fname]
+                            is_t3 = isinstance(fobj, pikepdf.Dictionary) and fobj.get("/Subtype") == Name.Type3
+                            break
+                state.font_is_type3 = is_t3
+                out.append(inst)
             elif op == "Tr" and args:
                 state.tr = int(args[0])
                 out.append(inst)
@@ -1281,15 +1602,64 @@ class DarkModeConverter:
                 if op in ("'", '"'):
                     state.tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -state.tl), state.tlm)
                     state.tm = state.tlm
+                do_faux_bold = False
+                faux_heading_fs = 12.0
                 if state.tr != 3 and state.raw_fill is not None:
                     text_ctm = _mat_mul(state.tm, state.ctm)
                     ax, ay = _xf_pt(0.0, 0.0, text_ctm)
                     surf = self._lookup_surface(ax, ay, surface_stack)
                     mapped = map_color(state.raw_fill, "text", self.theme, surf.mapped_rgb, surf.orig_Y)
+
+                    if page_plan is not None and page_plan.apply_visual and surf.orig_Y >= 0.35:
+                        orig_L, orig_C, _ = rgb_to_oklch_scalar(state.raw_fill)
+                        if orig_C < 0.032 and orig_L <= 0.68:
+                            matched_h = None
+                            for hi in page_plan.headings:
+                                if (hi.bbox[0] - 6.0 <= ax <= hi.bbox[2] + 6.0) and (
+                                    hi.bbox[1] - 3.0 <= ay <= hi.bbox[3] + 3.0
+                                ):
+                                    matched_h = hi
+                                    break
+                            if matched_h is not None:
+                                if matched_h.tier <= 1:
+                                    accent = self.theme.heading_h1
+                                elif matched_h.tier == 2:
+                                    accent = self.theme.heading_h2
+                                else:
+                                    accent = self.theme.heading_h3
+                                mapped = ensure_contrast(accent, surf.mapped_rgb, 5.5, self.theme.primary_ink, max_L=0.85)
+                                if (
+                                    matched_h.needs_faux_bold
+                                    and state.tr == 0
+                                    and active_stroke_pat is None
+                                    and not state.font_is_type3
+                                ):
+                                    do_faux_bold = True
+                                    faux_heading_fs = matched_h.font_size
+                            else:
+                                for lt in page_plan.links:
+                                    if lt.tint_run and (lt.rect[0] - 4.0 <= ax <= lt.rect[2] + 4.0) and (
+                                        lt.rect[1] - 3.0 <= ay <= lt.rect[3] + 3.0
+                                    ):
+                                        mapped = ensure_contrast(
+                                            self.theme.link_ink, surf.mapped_rgb, 5.5, self.theme.primary_ink, max_L=0.85
+                                        )
+                                        break
+
                     emit_rg_if_needed(mapped)
-                    if state.tr in (1, 2, 5, 6):
+                    if do_faux_bold:
+                        tm_ctm_scale = 0.5 * (math.hypot(text_ctm[0], text_ctm[1]) + math.hypot(text_ctm[2], text_ctm[3]))
+                        target_lw = max(0.18, min(0.38, 0.018 * faux_heading_fs))
+                        eff_lw = _fmt(target_lw / max(tm_ctm_scale, 1e-4))
+                        out.append(ContentStreamInstruction([eff_lw], Operator("w")))
+                        emit_RG_if_needed(mapped)
+                        out.append(ContentStreamInstruction([2], Operator("Tr")))
+                    elif state.tr in (1, 2, 5, 6):
                         emit_RG_if_needed(mapped)
                 out.append(inst)
+                if do_faux_bold:
+                    out.append(ContentStreamInstruction([state.tr], Operator("Tr")))
+                    out.append(ContentStreamInstruction([_fmt(state.line_width)], Operator("w")))
 
             elif op == "m" and len(args) >= 2:
                 cur_pt = (float(args[0]), float(args[1]))
@@ -1478,8 +1848,13 @@ class DarkModeConverter:
                         out.append(inst)
                         continue
 
+                    img_cov = _bbox_area(img_bbox) / crop_area
                     new_img, kind, orig_y, mean_ink = self._get_or_adapt_image(
-                        pdf, xobj, is_wm=is_wm, container_orig_y=img_bg_surf.orig_Y
+                        pdf,
+                        xobj,
+                        is_wm=is_wm,
+                        container_orig_y=img_bg_surf.orig_Y,
+                        enhance_scan=(self.enhance != "off" and img_cov >= 0.50),
                     )
                     new_name = Name(f"{xname}_{'wm' if is_wm else 'dm'}")
                     if "/XObject" not in resources:
@@ -1532,9 +1907,29 @@ class DarkModeConverter:
                     fcy = 0.5 * (form_bbox[1] + form_bbox[3])
                     bg_surf = self._lookup_surface(fcx, fcy, surface_stack)
 
+                    has_enhance_overlap = False
+                    if page_plan is not None and page_plan.apply_visual:
+                        fb_pad = (form_bbox[0] - 6.0, form_bbox[1] - 6.0, form_bbox[2] + 6.0, form_bbox[3] + 6.0)
+                        for hi in page_plan.headings:
+                            if not (hi.bbox[2] < fb_pad[0] or fb_pad[2] < hi.bbox[0] or hi.bbox[3] < fb_pad[1] or fb_pad[3] < hi.bbox[1]):
+                                has_enhance_overlap = True
+                                break
+                        if not has_enhance_overlap:
+                            for lt in page_plan.links:
+                                if lt.tint_run and not (
+                                    lt.rect[2] < fb_pad[0] or fb_pad[2] < lt.rect[0] or lt.rect[3] < fb_pad[1] or fb_pad[3] < lt.rect[1]
+                                ):
+                                    has_enhance_overlap = True
+                                    break
+
+                    ctx_suffix = (
+                        f"_p{page_idx}_{round(eff_ctm[4], 1)}_{round(eff_ctm[5], 1)}"
+                        if has_enhance_overlap
+                        else ""
+                    )
                     ctx_key = (
                         og,
-                        f"{round(eff_ctm[0], 3)}_{round(eff_ctm[3], 3)}_{round(bg_surf.orig_Y, 1)}_{rgb_to_hex(bg_surf.mapped_rgb)}",
+                        f"{round(eff_ctm[0], 3)}_{round(eff_ctm[3], 3)}_{round(bg_surf.orig_Y, 1)}_{rgb_to_hex(bg_surf.mapped_rgb)}{ctx_suffix}",
                     )
                     cached_form = self._form_cache.get_item(ctx_key)
                     if cached_form is None:
@@ -1553,6 +1948,8 @@ class DarkModeConverter:
                             crop_area=crop_area,
                             surface_stack=surface_stack,
                             visited_forms=visited_forms,
+                            page_idx=page_idx,
+                            page_plan=page_plan if has_enhance_overlap else None,
                         )
                         for _ in range(f_extra_q):
                             rewritten_form.append(ContentStreamInstruction([], Operator("Q")))
