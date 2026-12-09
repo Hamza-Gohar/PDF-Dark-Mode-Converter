@@ -1044,3 +1044,25 @@ def test_docx_p1_chart_style_multihop_scheme_map(tmp_path: Path) -> None:
     assert wcag_luminance(hex_to_rgb(callout_fill)) < 0.05
 
 
+def test_docx_p2_lo_timeout_forwarding_and_recursive_docx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify --lo-timeout forwards cleanly to export_docx_to_pdf and --recursive picks up nested .Docx files."""
+    nested = tmp_path / "nested" / "sub"
+    nested.mkdir(parents=True)
+    doc_xml = f'<w:document xmlns:w="{W_TRANS}"><w:body><w:p><w:r><w:t>Hello Timeout</w:t></w:r></w:p></w:body></w:document>'.encode("utf-8")
+    src = _build_docx(nested / "Sample.Docx", {"word/document.xml": doc_xml})
+
+    seen_timeouts: List[int] = []
+
+    def fake_export(docx_path: Path, pdf_out_path: Path, timeout: int = 120, progress_callback=None) -> None:
+        seen_timeouts.append(timeout)
+        pdf_out_path.write_bytes(b"%PDF-1.4\n")
+
+    monkeypatch.setattr("darkpdf_core.cli.export_docx_to_pdf", fake_export)
+    out_dir = tmp_path / "out_rec"
+    rc = cli_main([str(tmp_path / "nested"), "--recursive", "--to", "pdf", "--lo-timeout", "45", "--out-dir", str(out_dir), "--quiet"])
+    assert rc == EXIT_OK
+    assert seen_timeouts == [45]
+    assert (out_dir / "sub" / "Sample (Dark Mode).pdf").exists()
+
+
+

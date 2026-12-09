@@ -593,3 +593,180 @@ def test_real_world_table_rules_leaders_and_ocr_heading_guards(tmp_path: Path) -
     ocr_titles = [it.get_title() for it in doc_o.get_toc()]
     doc_o.close()
     assert ocr_titles == ["Chapter 1 Overview", "METHODS AND MATERIALS"], ocr_titles
+
+
+def _encode_unicode_mapped_font(
+    pdf: pikepdf.Pdf, strings: list[str]
+) -> tuple[pikepdf.Dictionary, dict[str, bytes]]:
+    """Build a non-builtin Type1 font with 1-to-1 ToUnicode char mapping and encoded byte strings."""
+    char_to_code: dict[str, int] = {}
+    code = 33
+    bf_lines: list[str] = []
+    encoded: dict[str, bytes] = {}
+    for s in strings:
+        buf = bytearray()
+        for ch in s:
+            if ch not in char_to_code:
+                while code in (ord("("), ord(")"), ord("\\")):
+                    code += 1
+                char_to_code[ch] = code
+                bf_lines.append(f"<{code:02X}> <{ord(ch):04X}>")
+                code += 1
+            buf.append(char_to_code[ch])
+        encoded[s] = bytes(buf)
+    cmap = (
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+        "/CIDSystemInfo << /Registry (Test) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /TestUCS def /CMapType 2 def\n"
+        "1 begincodespacerange <00> <FF> endcodespacerange\n"
+        f"{len(bf_lines)} beginbfchar\n"
+        + "\n".join(bf_lines)
+        + "\nendbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end\n"
+    ).encode("ascii")
+    font = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font,
+        Subtype=pikepdf.Name.Type1,
+        BaseFont=pikepdf.Name.TestMappedFont,
+        FirstChar=32,
+        LastChar=126,
+        Widths=[600] * 95,
+        ToUnicode=pdf.make_indirect(pdf.make_stream(cmap)),
+    )
+    return font, encoded
+
+
+def test_p2_multicol_reading_order_span_merge_rules_specimens_and_ocr_noise(tmp_path: Path) -> None:
+    """Verify band-aware 2-col ordering, centered+left span merges, rule prose/specimen guards, and OCR noise filtering."""
+    inp = tmp_path / "p2_multicol.pdf"
+    out = tmp_path / "p2_multicol_dark.pdf"
+
+    s_b = "باب اول تعارف"
+    s_c = "فصل دوم مباحث"
+    s_p = "یہ ایک عام سادہ اردو پیراگراف کی سطر ہے جس میں مکمل جملے موجود ہیں"
+    s_j = "جناب مثال متن اردو"
+    # Visual LTR streams matching RTL BiDi extraction back to noisy Arabic/Urdu strings
+    v_b = s_b[::-1]
+    v_c = s_c[::-1]
+    v_p = s_p[::-1]
+    v_j = s_j[::-1]
+    v_g = "ںاد یت"[::-1] + "2237777"
+    v_h = "0كج -- رس 5ات"
+    v_i = "70 ں ا جج ج 00 کر ت"
+    v_k = "یسید ھت"[::-1]
+
+    with pikepdf.Pdf.new() as pdf:
+        f_reg = _make_font(pdf, "Helvetica")
+        f_bold = _make_font(pdf, "Helvetica-Bold")
+        f_urdu, uenc = _encode_unicode_mapped_font(pdf, [v_b, v_c, v_p, v_j, v_g, v_h, v_i, v_k])
+        res = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=f_reg, F2=f_bold, FU=pdf.make_indirect(f_urdu)))
+
+        # Page 0: centered spanning 2-line title + left-aligned 2-line span title + column headings above/below mid-page span banner
+        p0_lines = [
+            b"0 0 0 rg\n",
+            b"BT /F2 20 Tf 60 740 Td (Wide Centered Spanning Title Across The Page Header) Tj ET\n",
+            b"BT /F2 20 Tf 236 716 Td (Subline Center) Tj ET\n",
+            b"BT /F2 16 Tf 72 670 Td (Very Wide Left Aligned Spanning Section Heading Extending Over Both) Tj ET\n",
+            b"BT /F2 16 Tf 72 650 Td (Columns cleanly) Tj ET\n",
+            # Upper band two-column prose + headings above mid-page span
+            b"BT /F2 13 Tf 54 600 Td (1.1 Upper Left Heading) Tj ET\n",
+            b"BT /F1 10 Tf 54 582 Td (Upper left body prose filling col zero width cleanly.) Tj ET\n",
+            b"BT /F1 10 Tf 54 568 Td (Upper left body line two filling column zero cleanly.) Tj ET\n",
+            b"BT /F1 10 Tf 54 554 Td (Upper left body line three filling column zero cleanly.) Tj ET\n",
+            b"BT /F2 13 Tf 330 600 Td (1.2 Upper Right Heading) Tj ET\n",
+            b"BT /F1 10 Tf 330 582 Td (Upper right body line one filling column one width.) Tj ET\n",
+            b"BT /F1 10 Tf 330 568 Td (Upper right body line two filling column one width.) Tj ET\n",
+            b"BT /F1 10 Tf 330 554 Td (Upper right body line three filling column one width.) Tj ET\n",
+            # Mid-page wide spanning heading separating upper & lower 2-column bands
+            b"BT /F2 15 Tf 72 480 Td (2. Full Width Mid Page Section Spanning Across Both Columns) Tj ET\n",
+            b"BT /F2 13 Tf 54 430 Td (2.1 Lower Left Heading) Tj ET\n",
+            b"BT /F1 10 Tf 54 412 Td (Lower left body prose line one filling col zero width.) Tj ET\n",
+            b"BT /F1 10 Tf 54 398 Td (Lower left body prose line two filling col zero width.) Tj ET\n",
+            b"BT /F2 13 Tf 330 430 Td (2.2 Lower Right Heading) Tj ET\n",
+            b"BT /F1 10 Tf 330 412 Td (Lower right body prose line one filling col one width.) Tj ET\n",
+            b"BT /F1 10 Tf 330 398 Td (Lower right body prose line two filling col one width.) Tj ET\n",
+        ]
+
+        # Page 1: PDF stream writes right column BEFORE left column + adds wrapped rule & foreign specimen
+        p1_lines = [
+            b"0 0 0 rg\n",
+            # Column 1 emitted FIRST in stream
+            b"BT /F2 15 Tf 330 720 Td (6. Implementation) Tj ET\n",
+            b"BT /F2 13 Tf 330 680 Td (6.1 Runtime Detail) Tj ET\n",
+            b"BT /F1 10 Tf 330 660 Td (Right column body prose line one here now.) Tj ET\n",
+            b"BT /F1 10 Tf 330 645 Td (Right column body prose line two here now.) Tj ET\n",
+            b"BT /F1 10 Tf 330 630 Td (Right column body prose line three here now.) Tj ET\n",
+            # Column 0 emitted SECOND in stream
+            b"BT /F2 15 Tf 54 720 Td (5. Analysis) Tj ET\n",
+            b"BT /F2 13 Tf 54 680 Td (5.1 Sub Analysis) Tj ET\n",
+            b"BT /F1 10 Tf 54 660 Td (Left column body prose line one here now.) Tj ET\n",
+            b"BT /F1 10 Tf 54 645 Td (Left column body prose line two here now.) Tj ET\n",
+            # Wrapped body-sized single-number rule prose (must NOT become a heading)
+            b"BT /F1 10 Tf 54 580 Td (14. Numbered rule ending with) Tj ET\n",
+            b"BT /F1 10 Tf 70 564 Td (hanging continuation prose line.) Tj ET\n",
+            # Unbolded 12pt Arabic specimen inside predominantly 10pt Latin doc (must NOT become a heading)
+            b"BT /FU 12 Tf 70 520 Td (" + uenc[v_j] + b") Tj ET\n",
+        ]
+
+        for st in (b"".join(p0_lines), b"".join(p1_lines)):
+            pdf.pages.append(
+                pikepdf.Page(pikepdf.Dictionary(Type=pikepdf.Name.Page, MediaBox=[0, 0, 612, 792], Resources=res, Contents=pdf.make_stream(st)))
+            )
+        pdf.save(inp)
+
+    DarkModeConverter("warm-charcoal", enhance="auto").convert(inp, out)
+    doc = pdfium.PdfDocument(str(out))
+    titles = [it.get_title() for it in doc.get_toc()]
+    doc.close()
+
+    assert "Wide Centered Spanning Title Across The Page Header Subline Center" in titles, titles
+    assert "Subline Center" not in titles, titles
+    assert "Very Wide Left Aligned Spanning Section Heading Extending Over Both Columns cleanly" in titles, titles
+    assert "Columns cleanly" not in titles, titles
+    # Mid-page band order and page-1 column reading order
+    assert titles.index("1.1 Upper Left Heading") < titles.index("1.2 Upper Right Heading")
+    assert titles.index("1.2 Upper Right Heading") < titles.index("2. Full Width Mid Page Section Spanning Across Both Columns")
+    assert titles.index("2. Full Width Mid Page Section Spanning Across Both Columns") < titles.index("2.1 Lower Left Heading")
+    assert titles.index("5. Analysis") < titles.index("5.1 Sub Analysis") < titles.index("6. Implementation") < titles.index("6.1 Runtime Detail"), titles
+    assert not any("14. Numbered rule" in t for t in titles), titles
+    assert not any("جناب مثال" in t for t in titles), titles
+
+    # Complex-script 3 Tr OCR noise filter check
+    ocr_in = tmp_path / "p2_urdu_ocr.pdf"
+    ocr_out = tmp_path / "p2_urdu_ocr_dark.pdf"
+    scan = Image.new("RGB", (612, 792), (242, 238, 226))
+    ImageDraw.Draw(scan).rectangle([80, 120, 500, 130], fill=(40, 40, 40))
+    with pikepdf.Pdf.new() as pdf:
+        xobj = make_pdf_image_xobject(pdf, scan)
+        f_urdu, uenc = _encode_unicode_mapped_font(pdf, [v_b, v_c, v_p, v_j, v_g, v_h, v_i, v_k])
+        res = pikepdf.Dictionary(
+            XObject=pikepdf.Dictionary(Im0=pdf.make_indirect(xobj)),
+            Font=pikepdf.Dictionary(FU=pdf.make_indirect(f_urdu)),
+        )
+        s0 = (
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+            + b"0 0 0 rg BT 3 Tr /FU 18 Tf 72 720 Td (" + uenc[v_b] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 24 Tf 72 650 Td (" + uenc[v_g] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 24 Tf 72 590 Td (" + uenc[v_h] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 24 Tf 72 530 Td (" + uenc[v_i] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 24 Tf 72 470 Td (" + uenc[v_k] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 12 Tf 72 410 Td (" + uenc[v_p] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 12 Tf 72 385 Td (" + uenc[v_p] + b") Tj 0 Tr ET\n"
+        )
+        s1 = (
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+            + b"0 0 0 rg BT 3 Tr /FU 18 Tf 72 720 Td (" + uenc[v_c] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 12 Tf 72 670 Td (" + uenc[v_p] + b") Tj 0 Tr ET\n"
+            + b"0 0 0 rg BT 3 Tr /FU 12 Tf 72 645 Td (" + uenc[v_p] + b") Tj 0 Tr ET\n"
+        )
+        for st in (s0, s1):
+            pdf.pages.append(
+                pikepdf.Page(pikepdf.Dictionary(Type=pikepdf.Name.Page, MediaBox=[0, 0, 612, 792], Resources=res, Contents=pdf.make_stream(st)))
+            )
+        pdf.save(ocr_in)
+
+    DarkModeConverter("warm-charcoal", enhance="auto").convert(ocr_in, ocr_out)
+    doc_o = pdfium.PdfDocument(str(ocr_out))
+    ocr_titles = [it.get_title() for it in doc_o.get_toc()]
+    doc_o.close()
+    assert ocr_titles == ["باب اول تعارف", "فصل دوم مباحث"], ocr_titles
+

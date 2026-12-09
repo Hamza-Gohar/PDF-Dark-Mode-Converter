@@ -43,6 +43,10 @@ _STOPWORDS = frozenset({
     "the", "and", "for", "with", "from", "that", "this", "into", "over", "under",
     "about", "part", "page", "section", "chapter", "table", "contents",
 })
+_TRAILING_CONT_WORDS = frozenset({
+    "the", "a", "an", "of", "to", "in", "on", "at", "by", "for",
+    "with", "from", "is", "are", "was", "were", "or", "and", "that", "which", "it", "when",
+})
 _BOLD_FONT_TOKENS = ("bold", "semibold", "demibold", "demi", "heavy", "black", "extrabold", "ultrabold")
 
 
@@ -393,6 +397,15 @@ def _extract_page_data(
         bc = ctypes.c_uint()
         ac = ctypes.c_uint()
         flags_c = ctypes.c_int()
+        bl = ctypes.c_float()
+        bb = ctypes.c_float()
+        br = ctypes.c_float()
+        bt = ctypes.c_float()
+        b_l_d, b_r_d, b_b_d, b_t_d = ctypes.byref(l_d), ctypes.byref(r_d), ctypes.byref(b_d), ctypes.byref(t_d)
+        b_ox_d, b_oy_d = ctypes.byref(ox_d), ctypes.byref(oy_d)
+        b_rc, b_gc, b_bc, b_ac = ctypes.byref(rc), ctypes.byref(gc), ctypes.byref(bc), ctypes.byref(ac)
+        b_flags = ctypes.byref(flags_c)
+        b_bl, b_bb, b_br, b_bt = ctypes.byref(bl), ctypes.byref(bb), ctypes.byref(br), ctypes.byref(bt)
 
         last_tobj_addr: Optional[int] = None
         cur_bold = False
@@ -403,6 +416,7 @@ def _extract_page_data(
         cur_h_bin: Optional[int] = None
         cur_alpha_v = 255
         fmat = pdfium_c.FS_MATRIX()
+        b_fmat = ctypes.byref(fmat)
 
         # Per-char compact tuples: (ci, ch, bbox, v_bbox, v_ox, v_oy, fs, rm, is_bold, is_neutral, uerr)
         samples: List[Tuple[int, str, BBox, BBox, float, float, float, int, bool, bool, bool]] = []
@@ -424,23 +438,20 @@ def _extract_page_data(
                 last_tobj_addr = tobj_addr
                 if tobj:
                     cur_rm = int(pdfium_c.FPDFTextObj_GetTextRenderMode(tobj))
-                    ln_f = pdfium_c.FPDFText_GetFontInfo(tp, ci, font_buf, 128, ctypes.byref(flags_c))
+                    ln_f = pdfium_c.FPDFText_GetFontInfo(tp, ci, font_buf, 128, b_flags)
                     fname = font_buf.value.decode("utf-8", errors="ignore") if ln_f > 0 else ""
                     fw = int(pdfium_c.FPDFText_GetFontWeight(tp, ci))
                     cur_bold = _is_bold_font(fname, flags_c.value, fw, cur_rm)
-                    if pdfium_c.FPDFText_GetMatrix(tp, ci, ctypes.byref(fmat)):
+                    if pdfium_c.FPDFText_GetMatrix(tp, ci, b_fmat):
                         sc = 0.5 * (math.hypot(fmat.a, fmat.b) + math.hypot(fmat.c, fmat.d))
                         cur_mat_scale = sc if sc > 1e-4 else 1.0
                     else:
                         cur_mat_scale = 1.0
-                    bl, bb, br, bt = ctypes.c_float(), ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
-                    if pdfium_c.FPDFPageObj_GetBounds(tobj, ctypes.byref(bl), ctypes.byref(bb), ctypes.byref(br), ctypes.byref(bt)):
+                    if pdfium_c.FPDFPageObj_GetBounds(tobj, b_bl, b_bb, b_br, b_bt):
                         cur_obj_bounds = (float(bl.value), float(bb.value), float(br.value), float(bt.value))
                     else:
                         cur_obj_bounds = None
-                    ok_col = pdfium_c.FPDFText_GetFillColor(
-                        tp, ci, ctypes.byref(rc), ctypes.byref(gc), ctypes.byref(bc), ctypes.byref(ac)
-                    )
+                    ok_col = pdfium_c.FPDFText_GetFillColor(tp, ci, b_rc, b_gc, b_bc, b_ac)
                     cur_alpha_v = int(ac.value) if ok_col else 255
                     rgb8 = (int(rc.value), int(gc.value), int(bc.value)) if ok_col else (0, 0, 0)
                     cached = color_cache.get(rgb8)
@@ -466,9 +477,9 @@ def _extract_page_data(
 
             fs = float(pdfium_c.FPDFText_GetFontSize(tp, ci)) * cur_mat_scale
             # Verified PDFium C order: FPDFText_GetCharBox(tp, ci, &left, &right, &bottom, &top)
-            pdfium_c.FPDFText_GetCharBox(tp, ci, ctypes.byref(l_d), ctypes.byref(r_d), ctypes.byref(b_d), ctypes.byref(t_d))
+            pdfium_c.FPDFText_GetCharBox(tp, ci, b_l_d, b_r_d, b_b_d, b_t_d)
             raw_box = (float(l_d.value), float(b_d.value), float(r_d.value), float(t_d.value))
-            pdfium_c.FPDFText_GetCharOrigin(tp, ci, ctypes.byref(ox_d), ctypes.byref(oy_d))
+            pdfium_c.FPDFText_GetCharOrigin(tp, ci, b_ox_d, b_oy_d)
             vox, voy = _to_visual_pt(float(ox_d.value), float(oy_d.value), meta.crop, meta.rotate)
             v_box = _to_visual_bbox(raw_box, meta.crop, meta.rotate)
 
@@ -856,9 +867,10 @@ def _detect_columns_and_tables(
                 cols = [(0.0, mid), (mid, vis_w)]
 
     is_multi_col = len(cols) > 1
+    mid_x = cols[0][1] if is_multi_col else 0.5 * vis_w
     for ln in lines:
         lw = ln.v_bbox[2] - ln.v_bbox[0]
-        if is_multi_col and lw >= 0.65 * vis_w:
+        if is_multi_col and (lw >= 0.65 * vis_w or (ln.v_bbox[0] < mid_x - 6.0 and ln.v_bbox[2] > mid_x + 6.0)):
             ln.col_id = "span"
             ln.col_width = vis_w
         elif is_multi_col:
@@ -921,18 +933,93 @@ def _detect_columns_and_tables(
     return cols, vis_w
 
 
+def _can_merge_line(
+    cur: TextLine,
+    nxt: TextLine,
+    horiz_rules: Sequence[BBox],
+    max_len: int = 160,
+    allow_right_align: bool = True,
+) -> bool:
+    if nxt.is_running_hf or nxt.in_table_row or nxt.is_ocr != cur.is_ocr:
+        return False
+    if abs(round(cur.font_size, 1) - round(nxt.font_size, 1)) > 0.35 or cur.is_bold != nxt.is_bold:
+        return False
+    edge_gap = cur.v_bbox[1] - nxt.v_bbox[3]
+    if edge_gap < -4.0 or edge_gap > 0.65 * cur.font_size:
+        return False
+    acx = 0.5 * (cur.v_bbox[0] + cur.v_bbox[2])
+    bcx = 0.5 * (nxt.v_bbox[0] + nxt.v_bbox[2])
+    x_aligned = (
+        abs(cur.v_bbox[0] - nxt.v_bbox[0]) <= 14.0
+        or abs(acx - bcx) <= 16.0
+        or (allow_right_align and abs(cur.v_bbox[2] - nxt.v_bbox[2]) <= 14.0)
+    )
+    if not x_aligned or (len(cur.text) + 1 + len(nxt.text)) > max_len:
+        return False
+    if horiz_rules:
+        ux0 = min(cur.v_bbox[0], nxt.v_bbox[0])
+        ux1 = max(cur.v_bbox[2], nxt.v_bbox[2])
+        if any(
+            min(ux1, rb[2]) - max(ux0, rb[0]) >= 4.0
+            and nxt.v_baseline_y <= 0.5 * (rb[1] + rb[3]) <= cur.v_baseline_y
+            for rb in horiz_rules
+        ):
+            return False
+    if cur.text.rstrip().endswith((".", ",", ";", "۔", "。", "!", "?")):
+        return False
+    return True
+
+
+def _join_wrapped_lines(cur: TextLine, nxt: TextLine) -> TextLine:
+    return TextLine(
+        page_idx=cur.page_idx,
+        text=f"{cur.text} {nxt.text}",
+        raw_char_indices=cur.raw_char_indices + (-1,) + nxt.raw_char_indices,
+        bbox=(
+            min(cur.bbox[0], nxt.bbox[0]),
+            min(cur.bbox[1], nxt.bbox[1]),
+            max(cur.bbox[2], nxt.bbox[2]),
+            max(cur.bbox[3], nxt.bbox[3]),
+        ),
+        v_bbox=(
+            min(cur.v_bbox[0], nxt.v_bbox[0]),
+            min(cur.v_bbox[1], nxt.v_bbox[1]),
+            max(cur.v_bbox[2], nxt.v_bbox[2]),
+            max(cur.v_bbox[3], nxt.v_bbox[3]),
+        ),
+        v_baseline_y=cur.v_baseline_y,
+        font_size=cur.font_size,
+        is_bold=cur.is_bold,
+        is_ocr=cur.is_ocr,
+        is_neutral=cur.is_neutral and nxt.is_neutral,
+        unicode_ok=cur.unicode_ok and nxt.unicode_ok,
+        is_rtl=cur.is_rtl or nxt.is_rtl,
+        is_complex_script=cur.is_complex_script or nxt.is_complex_script,
+        is_double_strike=cur.is_double_strike or nxt.is_double_strike,
+        col_id=cur.col_id,
+        col_width=cur.col_width,
+    )
+
+
 def _merge_wrapped_headings(lines: List[TextLine], horiz_rules: Sequence[BBox] = ()) -> List[TextLine]:
     """Merge multi-line wrapped heading/title blocks prior to candidate filtering."""
     by_col: Dict[str, List[TextLine]] = {}
     for ln in lines:
         by_col.setdefault(ln.col_id, []).append(ln)
 
+    col_keys = sorted(by_col.keys(), key=lambda k: (0 if k == "span" else 1, int(k) if k.isdigit() else 99))
+    consumed: set[int] = set()
+    non_hf_all = [ln for ln in lines if not ln.is_running_hf]
     merged_all: List[TextLine] = []
-    for col_lines in by_col.values():
-        col_lines.sort(key=lambda l: (-l.v_baseline_y, l.v_bbox[0]))
+
+    for col_key in col_keys:
+        col_lines = sorted((ln for ln in by_col[col_key] if id(ln) not in consumed), key=lambda l: (-l.v_baseline_y, l.v_bbox[0]))
         i = 0
         while i < len(col_lines):
             cur = col_lines[i]
+            if id(cur) in consumed:
+                i += 1
+                continue
             if cur.is_running_hf or cur.in_table_row or (not cur.unicode_ok and len(cur.text) < 2):
                 merged_all.append(cur)
                 i += 1
@@ -940,80 +1027,60 @@ def _merge_wrapped_headings(lines: List[TextLine], horiz_rules: Sequence[BBox] =
             j = i + 1
             while j < len(col_lines):
                 nxt = col_lines[j]
-                if nxt.is_running_hf or nxt.in_table_row or nxt.is_ocr != cur.is_ocr:
+                if id(nxt) in consumed or not _can_merge_line(cur, nxt, horiz_rules, max_len=160, allow_right_align=True):
                     break
-                if abs(round(cur.font_size, 1) - round(nxt.font_size, 1)) > 0.35 or cur.is_bold != nxt.is_bold:
-                    break
-                edge_gap = cur.v_bbox[1] - nxt.v_bbox[3]
-                if edge_gap < -4.0 or edge_gap > 0.65 * cur.font_size:
-                    break
-                acx = 0.5 * (cur.v_bbox[0] + cur.v_bbox[2])
-                bcx = 0.5 * (nxt.v_bbox[0] + nxt.v_bbox[2])
-                x_aligned = (
-                    abs(cur.v_bbox[0] - nxt.v_bbox[0]) <= 14.0
-                    or abs(acx - bcx) <= 16.0
-                    or abs(cur.v_bbox[2] - nxt.v_bbox[2]) <= 14.0
-                )
-                if not x_aligned or (len(cur.text) + 1 + len(nxt.text)) > 160:
-                    break
-                # Do not merge across horizontal rules dividing table cells or sections
-                if horiz_rules:
-                    ux0 = min(cur.v_bbox[0], nxt.v_bbox[0])
-                    ux1 = max(cur.v_bbox[2], nxt.v_bbox[2])
-                    if any(
-                        min(ux1, rb[2]) - max(ux0, rb[0]) >= 4.0
-                        and nxt.v_baseline_y <= 0.5 * (rb[1] + rb[3]) <= cur.v_baseline_y
-                        for rb in horiz_rules
-                    ):
-                        break
-                # Do not merge across body-like sentences ending in punctuation
-                if cur.text.rstrip().endswith((".", ",", ";", "۔", "。", "!", "?")):
-                    break
-                cur = TextLine(
-                    page_idx=cur.page_idx,
-                    text=f"{cur.text} {nxt.text}",
-                    raw_char_indices=cur.raw_char_indices + (-1,) + nxt.raw_char_indices,
-                    bbox=(
-                        min(cur.bbox[0], nxt.bbox[0]),
-                        min(cur.bbox[1], nxt.bbox[1]),
-                        max(cur.bbox[2], nxt.bbox[2]),
-                        max(cur.bbox[3], nxt.bbox[3]),
-                    ),
-                    v_bbox=(
-                        min(cur.v_bbox[0], nxt.v_bbox[0]),
-                        min(cur.v_bbox[1], nxt.v_bbox[1]),
-                        max(cur.v_bbox[2], nxt.v_bbox[2]),
-                        max(cur.v_bbox[3], nxt.v_bbox[3]),
-                    ),
-                    v_baseline_y=cur.v_baseline_y,
-                    font_size=cur.font_size,
-                    is_bold=cur.is_bold,
-                    is_ocr=cur.is_ocr,
-                    is_neutral=cur.is_neutral and nxt.is_neutral,
-                    unicode_ok=cur.unicode_ok and nxt.unicode_ok,
-                    is_rtl=cur.is_rtl or nxt.is_rtl,
-                    is_complex_script=cur.is_complex_script or nxt.is_complex_script,
-                    is_double_strike=cur.is_double_strike or nxt.is_double_strike,
-                    col_id=cur.col_id,
-                    col_width=cur.col_width,
-                )
+                consumed.add(id(nxt))
+                cur = _join_wrapped_lines(cur, nxt)
                 j += 1
+
+            # For spanning titles whose trailing short line landed in col 0/1 (left- or center-aligned, isolated vertically)
+            if col_key == "span":
+                while True:
+                    cand_match: Optional[TextLine] = None
+                    cands_below = sorted(
+                        (
+                            c for k2, lns2 in by_col.items() if k2 != "span"
+                            for c in lns2 if id(c) not in consumed and not c.is_running_hf and not c.in_table_row
+                        ),
+                        key=lambda l: (-l.v_baseline_y, l.v_bbox[0]),
+                    )
+                    for cand in cands_below:
+                        if cand.v_baseline_y > cur.v_baseline_y:
+                            continue
+                        gap = cur.v_bbox[1] - cand.v_bbox[3]
+                        if gap > 0.65 * cur.font_size:
+                            break
+                        if _can_merge_line(cur, cand, horiz_rules, max_len=160, allow_right_align=False):
+                            if not _match_heading_prefix(_normalize_for_match(cand.text))[0]:
+                                overlaps_other = any(
+                                    other is not cur and other is not cand and id(other) not in consumed
+                                    and min(cand.v_bbox[3], other.v_bbox[3]) > max(cand.v_bbox[1], other.v_bbox[1]) + 1.0
+                                    for other in non_hf_all
+                                )
+                                if not overlaps_other:
+                                    cand_match = cand
+                                    break
+                    if cand_match is None:
+                        break
+                    consumed.add(id(cand_match))
+                    cur = _join_wrapped_lines(cur, cand_match)
+
             merged_all.append(cur)
             i = j
     return merged_all
 
 
-def _match_heading_prefix(norm_text: str) -> Tuple[bool, Optional[int], Optional[Tuple[str, str]]]:
-    """Return (has_prefix, min_tier, optional_unique_xref_key)."""
+def _classify_heading_prefix(norm_text: str) -> Tuple[bool, bool, Optional[int], Optional[Tuple[str, str]]]:
+    """Return (has_prefix, is_single_num, min_tier, optional_unique_xref_key)."""
     m_multi = _RE_NUM_MULTI.match(norm_text)
     if m_multi:
         num = m_multi.group(1)
         depth = num.count(".") + 1
-        return True, min(3, depth), ("numbered", num)
+        return True, False, min(3, depth), ("numbered", num)
 
     m_single = _RE_NUM_SINGLE.match(norm_text)
     if m_single:
-        return True, 1, None
+        return True, True, 1, None
 
     m_named = _RE_NAMED_HEADING.match(norm_text)
     if m_named:
@@ -1021,13 +1088,88 @@ def _match_heading_prefix(norm_text: str) -> Tuple[bool, Optional[int], Optional
         ident = m_named.group(2)
         if ident:
             fam = "section" if kw.startswith("sec") else kw
-            return True, 1 if fam in ("chapter", "part", "appendix") else 2, (fam, ident.upper())
-        return True, 1, None
+            return True, False, 1 if fam in ("chapter", "part", "appendix") else 2, (fam, ident.upper())
+        return True, False, 1, None
 
     if _RE_ROMAN.match(norm_text) or _RE_ARABIC_HEADING.match(norm_text):
-        return True, 1, None
+        return True, False, 1, None
 
-    return False, None, None
+    return False, False, None, None
+
+
+def _match_heading_prefix(norm_text: str) -> Tuple[bool, Optional[int], Optional[Tuple[str, str]]]:
+    """Return (has_prefix, min_tier, optional_unique_xref_key)."""
+    hp, _, mt, xk = _classify_heading_prefix(norm_text)
+    return hp, mt, xk
+
+
+def _is_plausible_ocr_heading(norm: str, has_prefix: bool) -> bool:
+    """Reject noisy OCR digit/punctuation/fragment artifacts from bookmarks & headings."""
+    non_ws = [c for c in norm if not c.isspace()]
+    if not non_ws:
+        return False
+    digits = sum(1 for c in non_ws if c.isdigit())
+    puncts = sum(1 for c in non_ws if unicodedata.category(c).startswith("P"))
+    if (not has_prefix) and (digits / len(non_ws)) > 0.20:
+        return False
+    if (not has_prefix) and (puncts / len(non_ws)) > 0.30:
+        return False
+    if any(ch in ("_", "<", ">", '"') for ch in non_ws):
+        return False
+    for ca, cb in zip(norm, norm[1:]):
+        if ca.isdigit() and cb.isalpha() and _script_family(cb) in ("Arabic", "Indic"):
+            return False
+        if cb.isdigit() and ca.isalpha() and _script_family(ca) in ("Arabic", "Indic"):
+            return False
+
+    word_tokens: List[int] = []
+    for raw_tok in norm.split():
+        cleaned = raw_tok.strip(".,:;!?()[]{}\"'`-_/\\|<>،۔؛«»")
+        if not cleaned or not any(c.isalnum() for c in cleaned):
+            continue
+        letter_len = sum(1 for c in cleaned if c.isalpha() or unicodedata.category(c) in ("Mn", "Mc"))
+        word_tokens.append(letter_len)
+    if len(word_tokens) >= 3:
+        single_letter = sum(1 for wl in word_tokens if wl <= 1)
+        if (single_letter / len(word_tokens)) > 0.45:
+            return False
+    return True
+
+
+def _compute_doc_script_profile(pages_lines: Dict[int, List[TextLine]]) -> Tuple[str, float, bool]:
+    """Compute (dominant_alpha_script, latin_share, doc_is_rtl) across body/page lines."""
+    fam_counts: Dict[str, int] = {}
+    rtl_cnt = 0
+    total_alpha = 0
+
+    def _accumulate(use_ocr: bool) -> None:
+        nonlocal rtl_cnt, total_alpha
+        for lns in pages_lines.values():
+            for ln in lns:
+                if ln.is_running_hf or (not use_ocr and ln.is_ocr):
+                    continue
+                for ch in ln.text:
+                    if not ch.isalpha():
+                        continue
+                    fam = _script_family(ch)
+                    fam_counts[fam] = fam_counts.get(fam, 0) + 1
+                    total_alpha += 1
+                    if _is_rtl_char(ch):
+                        rtl_cnt += 1
+
+    _accumulate(use_ocr=False)
+    if total_alpha < 40:
+        fam_counts.clear()
+        rtl_cnt = 0
+        total_alpha = 0
+        _accumulate(use_ocr=True)
+
+    if total_alpha == 0:
+        return "Latin", 1.0, False
+    major = max(fam_counts.items(), key=lambda kv: kv[1])[0]
+    latin_share = fam_counts.get("Latin", 0) / total_alpha
+    doc_is_rtl = (rtl_cnt / total_alpha) > 0.40
+    return major, latin_share, doc_is_rtl
 
 
 def _compute_doc_metrics(
@@ -1197,18 +1339,21 @@ def analyze_document_enhancement(
                     toc_entry_line_ids.add(id(ln))
 
     body_fs, median_leading = _compute_doc_metrics(pages_lines, total_vis_chars)
+    doc_major_script, latin_share, doc_is_rtl = _compute_doc_script_profile(pages_lines)
 
     # Identify heading candidates
     raw_cands: List[Tuple[TextLine, Optional[int], Optional[Tuple[str, str]]]] = []
-    for p_idx, lines in pages_lines.items():
-        # Group by column for vertical gap checks
+    for p_idx in sorted(pages_lines.keys()):
+        lines = pages_lines[p_idx]
+        # Group by column in deterministic order for vertical gap checks
         by_col: Dict[str, List[TextLine]] = {}
         for ln in lines:
             if not ln.is_running_hf:
                 by_col.setdefault(ln.col_id, []).append(ln)
         span_lines = sorted(by_col.get("span", []), key=lambda l: -l.v_baseline_y)
 
-        for col_id, col_lines in by_col.items():
+        for col_id in sorted(by_col.keys(), key=lambda k: (0 if k == "span" else 1, int(k) if k.isdigit() else 99)):
+            col_lines = by_col[col_id]
             col_lines.sort(key=lambda l: -l.v_baseline_y)
             for idx, ln in enumerate(col_lines):
                 if ln.in_table_row or id(ln) in toc_entry_line_ids:
@@ -1218,7 +1363,7 @@ def analyze_document_enhancement(
                 if len(ln.text) >= 3 and vw < vh * 0.8:
                     continue
                 if ln.unicode_ok:
-                    if len(ln.text) < 3 or len(ln.text) > 140:
+                    if len(ln.text) < 3 or len(ln.text) > 160:
                         continue
                     if not any(ch.isalpha() for ch in ln.text):
                         continue
@@ -1230,7 +1375,7 @@ def analyze_document_enhancement(
                 norm = _normalize_for_match(ln.text)
                 if _RE_LEADER.search(norm):
                     continue
-                has_prefix, min_tier, xref_key = _match_heading_prefix(norm)
+                has_prefix, is_single_num, min_tier, xref_key = _classify_heading_prefix(norm)
                 r = ln.font_size / max(body_fs, 4.0)
 
                 if ln.unicode_ok:
@@ -1269,22 +1414,69 @@ def analyze_document_enhancement(
                 next_ln = col_lines[idx + 1] if (idx + 1) < len(col_lines) else None
                 followed_by_body = (
                     next_ln is None
-                    or (not next_ln.is_bold and (next_ln.font_size / max(body_fs, 4.0)) < 1.08)
+                    or (
+                        (not next_ln.is_bold)
+                        and (not next_ln.in_table_row)
+                        and (next_ln.font_size / max(body_fs, 4.0)) < 1.08
+                    )
                 )
 
                 alpha_chars = [c for c in norm if c.isalpha()]
                 is_all_caps = (len(alpha_chars) >= 4) and (norm.upper() == norm) and (norm.lower() != norm)
+                is_predom_complex = (
+                    (sum(1 for c in alpha_chars if _is_complex_script_char(c)) >= 0.50 * len(alpha_chars))
+                    if alpha_chars
+                    else False
+                )
                 short_stand = (ln.col_width <= 0.0 or vw <= 0.78 * ln.col_width or len(norm.split()) <= 9)
+
+                # Reject unbolded body-sized single-number rule prose & embedded foreign-script specimens
+                if ln.unicode_ok and (not ln.is_ocr) and is_single_num and r < 1.12 and (not ln.is_bold) and (not is_all_caps):
+                    stripped_norm = norm.rstrip()
+                    last_toks = stripped_norm.rstrip(".,;:-").split()
+                    last_word = last_toks[-1].lower() if last_toks else ""
+                    if stripped_norm.endswith((",", ";", "-", ":")) or last_word in _TRAILING_CONT_WORDS:
+                        continue
+                    if (
+                        next_ln is not None
+                        and (not next_ln.is_bold)
+                        and abs(next_ln.font_size - ln.font_size) <= 0.5
+                        and (ln.v_baseline_y - next_ln.v_baseline_y) <= 1.85 * ln.font_size
+                        and (not _match_heading_prefix(_normalize_for_match(next_ln.text))[0])
+                    ):
+                        nxt_first = next_ln.text.lstrip()[:1]
+                        hang_indent = (
+                            (ln.v_bbox[2] - next_ln.v_bbox[2] >= 6.0)
+                            if ln.is_rtl
+                            else (next_ln.v_bbox[0] - ln.v_bbox[0] >= 6.0)
+                        )
+                        col_filled = (ln.col_width > 0.0 and vw >= 0.72 * ln.col_width)
+                        if nxt_first.islower() or hang_indent or col_filled:
+                            continue
+
+                if (
+                    doc_major_script == "Latin"
+                    and latin_share >= 0.70
+                    and is_predom_complex
+                    and (not ln.is_bold)
+                    and r < 1.35
+                    and (not has_prefix)
+                ):
+                    continue
 
                 qualifies = False
                 if ln.is_ocr:
-                    # OCR bounding boxes fluctuate in estimated font size; require strong structural evidence
-                    if len(alpha_chars) >= 4 and (
-                        r >= 1.45
-                        or (is_all_caps and len(alpha_chars) >= 5 and len(norm.split()) <= 8 and gap_above_ok)
-                        or (has_prefix and gap_above_ok and short_stand)
-                    ):
-                        qualifies = True
+                    # OCR bounding boxes fluctuate in estimated font size; require plausible text & structural evidence
+                    if ln.unicode_ok and len(alpha_chars) >= 4 and _is_plausible_ocr_heading(norm, has_prefix):
+                        if is_predom_complex:
+                            if has_prefix and (r >= (1.15 if is_single_num else 0.96)) and gap_above_ok and short_stand:
+                                qualifies = True
+                        elif (
+                            r >= 1.45
+                            or (is_all_caps and len(alpha_chars) >= 5 and len(norm.split()) <= 8 and gap_above_ok)
+                            or (has_prefix and gap_above_ok and short_stand)
+                        ):
+                            qualifies = True
                 elif r >= 1.25:
                     qualifies = True
                 elif r >= 1.10 and gap_above_ok:
@@ -1295,6 +1487,37 @@ def analyze_document_enhancement(
 
                 if qualifies:
                     raw_cands.append((ln, min_tier, xref_key))
+
+    # Enforce band-aware multi-column reading order (splitting bands strictly at spanning headings)
+    span_ys_by_page: Dict[int, List[float]] = {}
+    for ln, _, _ in raw_cands:
+        if ln.col_id == "span":
+            span_ys_by_page.setdefault(ln.page_idx, []).append(ln.v_baseline_y)
+
+    page_primary_col: Dict[int, str] = {}
+    for p_idx in pages_lines:
+        p_lns = [x for x in pages_lines[p_idx] if not x.is_running_hf and not x.is_ocr]
+        if not p_lns:
+            p_lns = [x for x in pages_lines[p_idx] if not x.is_running_hf]
+        p_alpha = [c for x in p_lns for c in x.text if c.isalpha()]
+        if len(p_alpha) >= 12:
+            p_rtl = sum(1 for c in p_alpha if _is_rtl_char(c)) > 0.40 * len(p_alpha)
+        else:
+            p_rtl = doc_is_rtl
+        page_primary_col[p_idx] = "1" if p_rtl else "0"
+
+    def _reading_order_key(item: Tuple[TextLine, Optional[int], Optional[Tuple[str, str]]]) -> Tuple[int, int, int, float, float]:
+        ln = item[0]
+        sys_list = span_ys_by_page.get(ln.page_idx, ())
+        if ln.col_id == "span":
+            band_idx = sum(1 for sy in sys_list if sy >= ln.v_baseline_y - 2.0)
+            col_prio = 0
+        else:
+            band_idx = sum(1 for sy in sys_list if sy > ln.v_baseline_y + 2.0)
+            col_prio = 1 if ln.col_id == page_primary_col.get(ln.page_idx, "0") else 2
+        return (ln.page_idx, band_idx, col_prio, -ln.v_baseline_y, ln.v_bbox[0])
+
+    raw_cands.sort(key=_reading_order_key)
 
     # Rank distinct size tiers (splitting by boldness only near body font size)
     def _style_key(ln: TextLine) -> Tuple[float, bool]:

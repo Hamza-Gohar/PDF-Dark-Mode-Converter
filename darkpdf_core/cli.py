@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import pikepdf
 
@@ -30,9 +30,11 @@ def _collect_inputs(
     force: bool,
     to_fmt: str = "auto",
     out_ext: str = "",
-) -> List[Path]:
-    """Expand files/directories into a deduplicated list of PDF and DOCX paths."""
-    found: List[Path] = []
+    recursive: bool = False,
+    exclude_dir: Optional[Path] = None,
+) -> List[Tuple[Path, Optional[Path]]]:
+    """Expand files/directories into deduplicated (path, relative_subdir_or_None) inputs."""
+    found: List[Tuple[Path, Optional[Path]]] = []
     seen: set[Path] = set()
     for item in raw_inputs:
         p = Path(item).expanduser()
@@ -40,15 +42,24 @@ def _collect_inputs(
             print(f"[warn] Path not found, skipping: {p}", file=sys.stderr)
             continue
         if p.is_dir():
-            candidates = (
-                sorted(p.glob("*.pdf"))
-                + sorted(p.glob("*.PDF"))
-                + sorted(p.glob("*.docx"))
-                + sorted(p.glob("*.DOCX"))
-            )
+            raw_cands = sorted(p.rglob("*") if recursive else p.iterdir())
+            candidates: List[Tuple[Path, Optional[Path]]] = []
+            for cand in raw_cands:
+                if not cand.is_file() or cand.suffix.lower() not in (".pdf", ".docx"):
+                    continue
+                if exclude_dir is not None:
+                    try:
+                        cand.resolve().relative_to(exclude_dir)
+                        continue
+                    except ValueError:
+                        pass
+                rel_sub = cand.parent.relative_to(p) if recursive else None
+                if rel_sub == Path("."):
+                    rel_sub = None
+                candidates.append((cand, rel_sub))
         else:
-            candidates = [p]
-        for cand in candidates:
+            candidates = [(p, None)]
+        for cand, rel_sub in candidates:
             if cand.name.startswith("~$"):
                 continue
             resolved = cand.resolve()
@@ -58,7 +69,7 @@ def _collect_inputs(
             if not force and cand.stem.endswith(DARK_SUFFIX) and not is_docx_to_pdf:
                 continue
             seen.add(resolved)
-            found.append(cand)
+            found.append((cand, rel_sub))
     return found
 
 
@@ -134,9 +145,15 @@ def _pick_files_desktop() -> Optional[tuple[List[str], Optional[str]]]:
         return None
 
 
-def _default_output_path(inp: Path, out_dir: Optional[Path], target_ext: str) -> Path:
+def _default_output_path(
+    inp: Path,
+    out_dir: Optional[Path],
+    target_ext: str,
+    rel_subpath: Optional[Path] = None,
+) -> Path:
     stem = inp.stem if inp.stem.endswith(DARK_SUFFIX) else f"{inp.stem}{DARK_SUFFIX}"
-    target_dir = out_dir if out_dir is not None else inp.parent
+    base_dir = out_dir if out_dir is not None else inp.parent
+    target_dir = (base_dir / rel_subpath) if (out_dir is not None and rel_subpath is not None) else base_dir
     return target_dir / f"{stem}{target_ext}"
 
 
@@ -182,7 +199,19 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "always", "off"],
         help="Adaptive heading hierarchy, safe boldness, bookmarks & links for flat PDFs (default: auto).",
     )
-    parser.add_argument("--out", type=Path, default=None, help="Explicit output file path (single input only).")
+    parser.add_argument(
+        "--recursive",
+        "-r",
+        action="store_true",
+        help="Recursively scan input directories for PDF and DOCX files.",
+    )
+    parser.add_argument(
+        "--lo-timeout",
+        type=int,
+        default=120,
+        help="Timeout in seconds for LibreOffice --to pdf export (default: 120).",
+    )
+    parser.add_argument("--out", type=str, default=None, help="Explicit output file path (single input only).")
     parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write converted files into.")
     parser.add_argument("--password", default=None, help="Password for encrypted PDFs.")
     parser.add_argument(
@@ -219,6 +248,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         return EXIT_OK
 
+    if args.dpi <= 0 or args.dpi > 1200:
+        print(f"[error] --dpi must be between 1 and 1200 (got {args.dpi}).", file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.lo_timeout <= 0:
+        print(f"[error] --lo-timeout must be a positive integer (got {args.lo_timeout}).", file=sys.stderr)
+        return EXIT_USAGE
+
+    out_arg: Optional[Path] = None
+    if args.out is not None:
+        raw_out = args.out
+        has_trailing_sep = raw_out == "" or raw_out.endswith(("/", os.sep)) or bool(os.altsep and raw_out.endswith(os.altsep))
+        if has_trailing_sep:
+            print(f"[error] --out must be a file path, not a directory (use --out-dir): {raw_out!r}", file=sys.stderr)
+            return EXIT_USAGE
+        out_arg = Path(raw_out).expanduser()
+        if out_arg.exists() and out_arg.is_dir():
+            print(f"[error] --out must be a file path, not an existing directory (use --out-dir): {out_arg}", file=sys.stderr)
+            return EXIT_USAGE
+
+    out_dir_arg: Optional[Path] = args.out_dir.expanduser() if args.out_dir is not None else None
+    if out_dir_arg is not None and out_dir_arg.exists() and not out_dir_arg.is_dir():
+        print(f"[error] --out-dir exists and is not a directory: {out_dir_arg}", file=sys.stderr)
+        return EXIT_USAGE
+
     used_gui = False
     raw_inputs = list(args.inputs)
     chosen_theme = args.theme
@@ -236,8 +290,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             chosen_theme = picked_theme
         used_gui = True
 
-    out_ext_arg = args.out.suffix.lower() if args.out is not None else ""
-    docs = _collect_inputs(raw_inputs, force=args.force, to_fmt=args.to, out_ext=out_ext_arg)
+    out_ext_arg = out_arg.suffix.lower() if out_arg is not None else ""
+    exclude_dir = out_dir_arg.resolve() if (args.recursive and out_dir_arg is not None) else None
+    docs = _collect_inputs(
+        raw_inputs,
+        force=args.force,
+        to_fmt=args.to,
+        out_ext=out_ext_arg,
+        recursive=args.recursive,
+        exclude_dir=exclude_dir,
+    )
     if not docs:
         print(
             "No eligible PDF or DOCX files found (use --force to include '*(Dark Mode).*').",
@@ -245,26 +307,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return EXIT_ERROR
 
-    if args.out is not None and len(docs) > 1:
+    if out_arg is not None and len(docs) > 1:
         print("[error] --out can only be used with a single input file (use --out-dir for batch).", file=sys.stderr)
         return EXIT_USAGE
 
-    if args.out is not None and args.to != "auto":
+    if out_arg is not None and args.to != "auto":
         if args.to == "docx" and out_ext_arg and out_ext_arg != ".docx":
-            print(f"[error] --to docx conflicts with --out extension '{args.out.suffix}'.", file=sys.stderr)
+            print(f"[error] --to docx conflicts with --out extension '{out_arg.suffix}'.", file=sys.stderr)
             return EXIT_USAGE
         if args.to == "pdf" and out_ext_arg and out_ext_arg != ".pdf":
-            print(f"[error] --to pdf conflicts with --out extension '{args.out.suffix}'.", file=sys.stderr)
+            print(f"[error] --to pdf conflicts with --out extension '{out_arg.suffix}'.", file=sys.stderr)
             return EXIT_USAGE
 
-    for inp in docs:
+    for inp, _ in docs:
         inp_ext = inp.suffix.lower()
         if inp_ext == ".pdf" and (args.to == "docx" or out_ext_arg == ".docx"):
             print(f"[error] Cannot convert PDF input to .docx: {inp}", file=sys.stderr)
             return EXIT_USAGE
 
-    if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir_arg is not None:
+        out_dir_arg.mkdir(parents=True, exist_ok=True)
 
     errors = 0
     password_errors = 0
@@ -274,7 +336,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     reporter.begin_batch(len(docs))
     progress_cb = reporter if reporter.enabled else None
 
-    for file_idx, inp in enumerate(docs, start=1):
+    for file_idx, (inp, rel_sub) in enumerate(docs, start=1):
         inp_ext = inp.suffix.lower()
         if inp_ext == ".docx":
             want_pdf = (args.to == "pdf") or (args.to == "auto" and out_ext_arg == ".pdf")
@@ -287,7 +349,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             errors += 1
             continue
 
-        out_path = args.out if args.out is not None else _default_output_path(inp, args.out_dir, target_ext)
+        out_path = out_arg if out_arg is not None else _default_output_path(inp, out_dir_arg, target_ext, rel_subpath=rel_sub)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         if inp.resolve() == out_path.resolve():
@@ -319,7 +381,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if target_ext == ".pdf":
                     tmp_dark_docx = out_path.with_suffix(".dark_export.tmp.docx")
                     stats = docx_conv.convert(inp, tmp_dark_docx, force=args.force, progress_callback=progress_cb)
-                    export_docx_to_pdf(tmp_dark_docx, out_path, progress_callback=progress_cb)
+                    export_docx_to_pdf(tmp_dark_docx, out_path, timeout=args.lo_timeout, progress_callback=progress_cb)
                 else:
                     stats = docx_conv.convert(inp, out_path, force=args.force, progress_callback=progress_cb)
 
@@ -381,6 +443,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             reporter.clear()
             converted_paths.append(out_path)
+            if stats.get("stripped_encryption") and not args.quiet:
+                print(
+                    f"[warn] Source PDF was encrypted; output saved unencrypted: {out_path.name}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if not args.quiet:
                 extra_parts = []
                 if stats.get("pages_enhanced", 0):

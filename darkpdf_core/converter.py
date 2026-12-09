@@ -940,12 +940,18 @@ class DarkModeConverter:
 
     @classmethod
     def _needs_pdfium_decode(cls, xobj: pikepdf.Stream) -> bool:
-        """Return True for compression filters/flags where PdfImage misses codecs or alpha (JBIG2, CCITT EOB=false, JPX SMaskInData)."""
+        """Return True for compression filters/flags where PdfImage misses codecs or alpha (JBIG2, CCITT Group 3 / EOB=false, JPX SMaskInData)."""
         for fname, dparms in cls._normalize_image_filters(xobj):
             if fname == "/JBIG2Decode":
                 return True
-            if fname == "/CCITTFaxDecode" and isinstance(dparms, pikepdf.Dictionary):
-                if dparms.get("/EndOfBlock") is False:
+            if fname == "/CCITTFaxDecode":
+                if dparms is None:
+                    return True
+                try:
+                    k_val = int(dparms.get("/K", 0))
+                except Exception:
+                    k_val = 0
+                if k_val >= 0 or dparms.get("/EndOfBlock") is False:
                     return True
             if fname == "/JPXDecode" and int(xobj.get("/SMaskInData", 0)) > 0:
                 return True
@@ -1012,7 +1018,7 @@ class DarkModeConverter:
             is_gray_cs = cs_obj == Name.DeviceGray or (
                 isinstance(cs_obj, pikepdf.Array) and len(cs_obj) >= 2 and cs_obj[1] == Name.DeviceGray
             )
-            if bpc == 1 and scale == 1.0 and (is_gray_cs or cs_obj is None):
+            if bpc == 1 and (is_gray_cs or cs_obj is None):
                 return rgb_out.convert("L").point(lambda p: 255 if p >= 128 else 0, mode="1")
             return rgb_out
         except Exception:
@@ -1070,6 +1076,7 @@ class DarkModeConverter:
             "pages_enhanced": 0,
             "outlines_added": 0,
             "links_added": 0,
+            "stripped_encryption": False,
         }
         pdfium_doc: Optional[pdfium.PdfDocument] = None
 
@@ -1083,6 +1090,7 @@ class DarkModeConverter:
                 if total_pages == 0:
                     raise ValueError("Input PDF contains 0 pages.")
                 stats["pages"] = total_pages
+                stats["stripped_encryption"] = bool(pdf.is_encrypted)
                 self._ocg_info = self._build_ocg_context(pdf)
 
                 if self.watermarks == "dim" and self.mode != "raster":

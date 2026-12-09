@@ -150,6 +150,8 @@ Options:
   --dpi N               DPI when raster fallback or --mode raster runs (default: 220)
   --enhance {auto,always,off}
                         Adaptive heading hierarchy, safe boldness, bookmarks & links for flat PDFs (default: auto)
+  -r, --recursive       Recursively scan input directories for PDF and DOCX files
+  --lo-timeout N        Timeout in seconds for LibreOffice --to pdf export (default: 120)
   --out FILE            Explicit output path (single input only)
   --out-dir DIR         Output directory for batch conversion
   --password PASSWORD   Password for encrypted PDFs (prompts on TTY if omitted)

@@ -755,3 +755,90 @@ def test_p1_bars_colorspaces_bm_type3_widget_inline_jpeg_and_memory(tmp_path: Pa
             )
     assert classify_pil_image(grad_photo)[0] == "photo"
 
+
+def test_p2_ccitt_k0_decode_owner_encryption_warning_and_cli_hardening(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CCITT /K>=0 + omitted DecodeParms routing, owner-lock warning, and CLI validation/recursive scanning."""
+    # 1. _needs_pdfium_decode checks for /CCITTFaxDecode Group 3 vs Group 4
+    with pikepdf.Pdf.new() as pdf:
+        st_k0 = pdf.make_stream(b"\x00\x00")
+        st_k0[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        st_k0[pikepdf.Name.Filter] = pikepdf.Name.CCITTFaxDecode
+        st_k0[pikepdf.Name.DecodeParms] = pikepdf.Dictionary(K=0, Columns=8, Rows=2, EndOfBlock=True)
+        assert DarkModeConverter._needs_pdfium_decode(st_k0) is True
+
+        st_none_dp = pdf.make_stream(b"\x00\x00")
+        st_none_dp[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        st_none_dp[pikepdf.Name.Filter] = pikepdf.Name.CCITTFaxDecode
+        assert DarkModeConverter._needs_pdfium_decode(st_none_dp) is True
+
+        st_g4 = pdf.make_stream(b"\x00\x00")
+        st_g4[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        st_g4[pikepdf.Name.Filter] = pikepdf.Name.CCITTFaxDecode
+        st_g4[pikepdf.Name.DecodeParms] = pikepdf.Dictionary(K=-1, Columns=8, Rows=2, EndOfBlock=True)
+        assert DarkModeConverter._needs_pdfium_decode(st_g4) is False
+
+    # 2. Owner-locked encryption flag & warning vs unencrypted baseline
+    plain_pdf = tmp_path / "plain.pdf"
+    owner_pdf = tmp_path / "owner_locked.pdf"
+    plain_out = tmp_path / "plain_dark.pdf"
+    owner_out = tmp_path / "owner_dark.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        res = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=_make_font(pdf)))
+        s = b"0 0 0 rg BT /F1 12 Tf 72 720 Td (Hello World) Tj ET\n"
+        pdf.pages.append(
+            pikepdf.Page(pikepdf.Dictionary(Type=pikepdf.Name.Page, MediaBox=[0, 0, 612, 792], Resources=res, Contents=pdf.make_stream(s)))
+        )
+        pdf.save(plain_pdf)
+        pdf.save(owner_pdf, encryption=pikepdf.Encryption(user="", owner="owner_secret"))
+
+    st_plain = DarkModeConverter("warm-charcoal").convert(plain_pdf, plain_out)
+    assert st_plain["stripped_encryption"] is False
+    st_owner = DarkModeConverter("warm-charcoal").convert(owner_pdf, owner_out)
+    assert st_owner["stripped_encryption"] is True
+
+    capsys.readouterr()
+    assert cli_main([str(owner_pdf), "--out", str(tmp_path / "cli_owner_dark.pdf")]) == EXIT_OK
+    err_loud = capsys.readouterr().err
+    assert "encrypted" in err_loud.lower()
+
+    assert cli_main([str(owner_pdf), "--out", str(tmp_path / "cli_owner_quiet_dark.pdf"), "--quiet"]) == EXIT_OK
+    err_quiet = capsys.readouterr().err
+    assert "encrypted" not in err_quiet.lower()
+
+    # 3. CLI flag & path validation returns EXIT_USAGE (2) before input matching
+    existing_dir = tmp_path / "existing_dir"
+    existing_dir.mkdir()
+    assert cli_main([str(plain_pdf), "--dpi", "0"]) == EXIT_USAGE
+    assert cli_main([str(plain_pdf), "--dpi", "1500"]) == EXIT_USAGE
+    assert cli_main([str(plain_pdf), "--lo-timeout", "0"]) == EXIT_USAGE
+    assert cli_main([str(plain_pdf), "--out", str(existing_dir)]) == EXIT_USAGE
+    assert cli_main([str(plain_pdf), "--out", str(tmp_path / "nonexistent_dir") + "/"]) == EXIT_USAGE
+    assert cli_main([str(plain_pdf), "--out-dir", str(plain_pdf)]) == EXIT_USAGE
+
+    # 4. --recursive & mixed-case .Pdf discovery + mirrored subdirs under --out-dir (without self-reingestion)
+    rec_root = tmp_path / "rec_tree"
+    sub_a = rec_root / "sub_a"
+    sub_b = rec_root / "sub_b"
+    sub_a.mkdir(parents=True)
+    sub_b.mkdir(parents=True)
+    rec_out = rec_root / "out_sub"
+    shutil.copy2(plain_pdf, sub_a / "Same.Pdf")
+    shutil.copy2(plain_pdf, sub_b / "Same.Pdf")
+    # Also put a non-PDF file to confirm directory discovery skips non-PDF/DOCX cleanly
+    (sub_a / "notes.txt").write_text("ignore", encoding="utf-8")
+
+    # Non-recursive scan skips subdirectories
+    assert cli_main([str(rec_root), "--quiet"]) == EXIT_ERROR
+
+    # Recursive scan converts both mixed-case nested .Pdf files into distinct subdir outputs
+    assert cli_main([str(rec_root), "--recursive", "--out-dir", str(rec_out), "--quiet"]) == EXIT_OK
+    assert (rec_out / "sub_a" / "Same (Dark Mode).pdf").exists()
+    assert (rec_out / "sub_b" / "Same (Dark Mode).pdf").exists()
+
+    # Running again with --recursive --force --out-dir inside input skips already-generated files inside rec_out
+    assert cli_main([str(rec_root), "-r", "--force", "--out-dir", str(rec_out), "--quiet"]) == EXIT_OK
+    assert not list(rec_out.rglob("out_sub*"))
+
+
