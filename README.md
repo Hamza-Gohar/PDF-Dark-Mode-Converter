@@ -45,6 +45,8 @@ Most PDF dark-mode extensions and simple inverters invert raw RGB values (`1 - x
 
 Works on **Linux, macOS, and Windows** with zero external binary dependencies (`poppler` is not required).
 
+> **New to terminals or starting on a blank machine?** See the step-by-step [Beginner Installation & Auto-Update Guide (INSTALL.md)](INSTALL.md) for zero-prerequisite setup and automatic GitHub updates on Windows, macOS, and Linux.
+
 ### Option 1: Install globally with `uv` or `pipx` (recommended)
 ```bash
 uv tool install git+https://github.com/Hamza-Gohar/PDF-Dark-Mode-Converter.git
