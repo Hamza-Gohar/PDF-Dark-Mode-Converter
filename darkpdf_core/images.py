@@ -198,6 +198,40 @@ def adapt_watermark_pil(pil_img: Image.Image, theme: Theme, alpha_scale: float =
     return Image.fromarray(out, mode="RGBA")
 
 
+def estimate_smask_nonzero_alpha(smask_pil: Image.Image) -> float:
+    """Estimate mean nonzero alpha [0, 1] of a decoded /SMask image in bounded memory."""
+    small = _resized_rgba_sample(smask_pil.convert("L"), 192)
+    arr = small[..., 0]
+    nz = arr[arr > 0.02]
+    return float(np.mean(nz)) if nz.size > 0 else 1.0
+
+
+def analyze_watermark_image_metrics(pil_img: Image.Image) -> Tuple[float, float, float, float, float]:
+    """Compute bounded-memory watermark metrics: (p02_luma, mean_luma, p98_sat, white_frac, nz_alpha_mean)."""
+    small = _resized_rgba_sample(pil_img, 192)
+    rgb = small[..., :3]
+    alpha = small[..., 3]
+    nz_alpha = alpha[alpha > 0.02]
+    nz_alpha_mean = float(np.mean(nz_alpha)) if nz_alpha.size > 0 else 1.0
+
+    vis = alpha > 0.04
+    if not np.any(vis):
+        return (1.0, 1.0, 0.0, 1.0, 0.0)
+
+    vis_rgb = rgb[vis]
+    luma_vis = _luma_709(vis_rgb)
+    p02_luma = float(np.percentile(luma_vis, 2))
+    mean_luma = float(np.mean(luma_vis))
+    sat_vis = np.max(vis_rgb, axis=-1) - np.min(vis_rgb, axis=-1)
+    p98_sat = float(np.percentile(sat_vis, 98))
+
+    comp = rgb * alpha[..., None] + (1.0 - alpha[..., None])
+    comp_luma = _luma_709(comp)
+    comp_sat = np.max(comp, axis=-1) - np.min(comp, axis=-1)
+    white_frac = float(np.mean((comp_luma > 0.82) & (comp_sat < 0.14)))
+    return (p02_luma, mean_luma, p98_sat, white_frac, nz_alpha_mean)
+
+
 def _normalize_scan_paper_rgb(pil_rgb: Image.Image) -> Image.Image:
     """Gently flatten uneven paper illumination on camera/scanner pages in bounded memory."""
     w, h = pil_rgb.size

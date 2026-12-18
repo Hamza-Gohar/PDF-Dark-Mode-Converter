@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import math
+import re
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -17,7 +18,7 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pikepdf import ContentStreamInlineImage, ContentStreamInstruction, Name, Operator, PdfImage
 
-from .colors import RGB, Theme, _linear_to_srgb_scalar, ensure_contrast, get_theme, map_color, rgb_to_hex, rgb_to_oklch_scalar, wcag_luminance
+from .colors import RGB, Theme, _linear_to_srgb_scalar, ensure_contrast, get_theme, map_color, rgb_to_hex, rgb_to_oklch_scalar, wcag_contrast, wcag_luminance
 from .enhancer import (
     DocumentEnhancePlan,
     PageEnhancePlan,
@@ -33,7 +34,9 @@ from .images import (
     adapt_photo_pil,
     adapt_scan_or_diagram_pil,
     adapt_watermark_pil,
+    analyze_watermark_image_metrics,
     classify_pil_image,
+    estimate_smask_nonzero_alpha,
     has_bright_glare,
     make_pdf_image_xobject,
 )
@@ -125,7 +128,7 @@ def _clone_resource_dict(res: Optional[pikepdf.Dictionary]) -> pikepdf.Dictionar
     if res is None:
         return pikepdf.Dictionary()
     res_copy = copy.copy(res)
-    for sub in ("/XObject", "/ExtGState", "/Shading", "/ColorSpace", "/Pattern", "/Font"):
+    for sub in ("/XObject", "/ExtGState", "/Shading", "/ColorSpace", "/Pattern", "/Font", "/Properties"):
         if sub in res_copy and isinstance(res_copy[sub], pikepdf.Dictionary):
             res_copy[Name(sub)] = copy.copy(res_copy[sub])
     return res_copy
@@ -228,6 +231,82 @@ class _SurfaceIndex:
         return surfaces[best_idx]
 
 
+class _BBoxIndex:
+    """Spatial 2D grid index for O(1) non-watermark content overlap checks."""
+
+    def __init__(self, cell_size: float = 24.0, tol: float = 1.0) -> None:
+        self._items: List[Tuple[int, BBox]] = []
+        self._cell = cell_size
+        self._tol = tol
+        self._grid: Dict[Tuple[int, int], List[int]] = {}
+        self._overflow: List[int] = []
+
+    def add(self, elem_id: int, bbox: BBox) -> None:
+        bx0, by0, bx1, by1 = bbox
+        if bx1 <= bx0 or by1 <= by0:
+            return
+        idx = len(self._items)
+        self._items.append((elem_id, bbox))
+        tol = self._tol
+        cell = self._cell
+        cx0 = math.floor((bx0 - tol) / cell)
+        cy0 = math.floor((by0 - tol) / cell)
+        cx1 = math.floor((bx1 + tol) / cell)
+        cy1 = math.floor((by1 + tol) / cell)
+        nx = cx1 - cx0 + 1
+        ny = cy1 - cy0 + 1
+        if nx <= 0 or ny <= 0:
+            return
+        if nx * ny > 160:
+            self._overflow.append(idx)
+            return
+        grid = self._grid
+        for gx in range(cx0, cx1 + 1):
+            for gy in range(cy0, cy1 + 1):
+                key = (gx, gy)
+                bucket = grid.get(key)
+                if bucket is None:
+                    grid[key] = [idx]
+                else:
+                    bucket.append(idx)
+
+    def overlaps(self, bbox: BBox, exclude_ids: set[int]) -> bool:
+        bx0, by0, bx1, by1 = bbox
+        if bx1 <= bx0 or by1 <= by0:
+            return False
+        tol = self._tol
+        cell = self._cell
+        cx0 = math.floor((bx0 - tol) / cell)
+        cy0 = math.floor((by0 - tol) / cell)
+        cx1 = math.floor((bx1 + tol) / cell)
+        cy1 = math.floor((by1 + tol) / cell)
+
+        def _hits(item_idx: int) -> bool:
+            eid, ob = self._items[item_idx]
+            if eid in exclude_ids:
+                return False
+            return not (ob[2] + tol < bx0 or bx1 + tol < ob[0] or ob[3] + tol < by0 or by1 + tol < ob[1])
+
+        if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 160:
+            for i in range(len(self._items)):
+                if _hits(i):
+                    return True
+            return False
+
+        seen: set[int] = set()
+        for gx in range(cx0, cx1 + 1):
+            for gy in range(cy0, cy1 + 1):
+                for idx in self._grid.get((gx, gy), ()):
+                    if idx not in seen:
+                        seen.add(idx)
+                        if _hits(idx):
+                            return True
+        for idx in self._overflow:
+            if _hits(idx):
+                return True
+        return False
+
+
 @dataclass
 class ColorSpec:
     kind: str
@@ -248,8 +327,13 @@ class GState:
     ca: float = 1.0
     CA: float = 1.0
     bm_alpha_cap: float = 1.0
+    bm_name: Optional[str] = None
+    group_alpha_mult: float = 1.0
+    group_CA_mult: float = 1.0
     tr: int = 0
     line_width: float = 1.0
+    font_size: float = 12.0
+    tz: float = 100.0
     tl: float = 0.0
     tm: Matrix = IDENTITY
     tlm: Matrix = IDENTITY
@@ -268,8 +352,13 @@ class GState:
             ca=self.ca,
             CA=self.CA,
             bm_alpha_cap=self.bm_alpha_cap,
+            bm_name=self.bm_name,
+            group_alpha_mult=self.group_alpha_mult,
+            group_CA_mult=self.group_CA_mult,
             tr=self.tr,
             line_width=self.line_width,
+            font_size=self.font_size,
+            tz=self.tz,
             tl=self.tl,
             tm=self.tm,
             tlm=self.tlm,
@@ -822,6 +911,110 @@ class PageAnalysis:
     photo_placements: List[Tuple[pikepdf.Stream, Optional[pikepdf.Dictionary], BBox, bool, bool, bool]] = field(default_factory=list)
 
 
+@dataclass
+class _WmBdcSpan:
+    container_key: Any
+    start_idx: int
+    end_idx: int
+    min_q_depth: int
+    entry_q_depth: int
+    exit_q_depth: int
+    clip_leaked: bool
+    ocg_objgens: set = field(default_factory=set)
+
+    @property
+    def balanced(self) -> bool:
+        return (self.min_q_depth >= self.entry_q_depth) and (self.exit_q_depth == self.entry_q_depth) and (not self.clip_leaked)
+
+
+@dataclass
+class _WmImagePlacement:
+    container_key: Any
+    inst_idx: int
+    og: Any
+    page_idx: int
+    vbbox: BBox
+    cov: float
+    in_center: bool
+    eff_ca: float
+    eff_bm: Optional[str]
+    is_mask: bool
+    mask_fill_rgb: Optional[RGB]
+    surf_orig_y: float
+    in_layer1: bool
+    elem_id: int
+    res_name: Any
+
+
+@dataclass
+class _WmFormPlacement:
+    container_key: Any
+    inst_idx: int
+    og: Any
+    child_ck: Any
+    page_idx: int
+    xobj: pikepdf.Stream
+    painted_vbbox: BBox
+    area: float
+    in_center: bool
+    eff_ca: float
+    eff_CA: float
+    has_opaque_fills: bool
+    has_strokes: bool
+    min_orig_y: float
+    has_diagonal_text: bool
+    all_images_wm: bool
+    inner_eff_ca_max: float
+    in_layer1: bool
+    elem_id: int
+    inner_content_ids: set = field(default_factory=set)
+    res_name: Any = None
+
+
+@dataclass
+class _WmTextCluster:
+    container_key: Any
+    inst_indices: List[int]
+    adv_1000_list: List[float]
+    page_idx: int
+    vbbox: BBox
+    eff_fs: float
+    cos_t: float
+    sin_t: float
+    is_diagonal: bool
+    eff_ca: float
+    orig_rgb: RGB
+    orig_y: float
+    surf_orig_y: float
+    surf_mapped_rgb: RGB
+    payload_key: str
+    char_count: int
+    tr: int
+    in_layer1: bool
+    elem_id: int
+
+
+@dataclass
+class _WmPlan:
+    do_strip_keys: set = field(default_factory=set)
+    text_strip_keys: set = field(default_factory=set)
+    text_adv_map: Dict[Tuple[Any, int], float] = field(default_factory=dict)
+    text_cluster_count_by_container: Dict[Any, int] = field(default_factory=dict)
+    bdc_spans_by_container: Dict[Any, List[_WmBdcSpan]] = field(default_factory=dict)
+    kept_form_calls: Dict[Tuple[Any, int], Tuple[pikepdf.Stream, Any, Any]] = field(default_factory=dict)
+    annot_remove_by_page: Dict[int, set] = field(default_factory=dict)
+    annot_count_by_page: Dict[int, int] = field(default_factory=dict)
+    removed_ocg_objgens: set = field(default_factory=set)
+    total_targets: int = 0
+
+
+_WM_OC_NAME_RE = re.compile(r"\bwatermarks?\b", re.IGNORECASE)
+_WM_STAMP_RE = re.compile(
+    r"\b(draft|confidential|watermark|do[\s_-]?not[\s_-]?copy|sample|experimental|void|expired|top[\s_-]?secret|copy)\b",
+    re.IGNORECASE,
+)
+
+
 class DarkModeConverter:
     """Converts PDF pages to eye-friendly dark mode using pikepdf + pypdfium2."""
 
@@ -833,6 +1026,10 @@ class DarkModeConverter:
         raster_dpi: int = 220,
         enhance: str = "auto",
     ) -> None:
+        if mode not in ("auto", "vector", "raster"):
+            raise ValueError(f"Unknown conversion mode '{mode}'. Choose from: auto, vector, raster")
+        if watermarks not in ("dim", "keep-original", "remove"):
+            raise ValueError(f"Unknown watermarks mode '{watermarks}'. Choose from: dim, keep-original, remove")
         if enhance not in ("auto", "always", "off"):
             raise ValueError(f"Unknown enhance mode '{enhance}'. Choose from: auto, always, off")
         self.theme: Theme = get_theme(theme_name)
@@ -847,6 +1044,9 @@ class DarkModeConverter:
         self._gs_cache: Dict[Any, pikepdf.Dictionary] = {}
         self._shading_cache: Dict[Any, Tuple[pikepdf.Dictionary, RGB, float]] = {}
         self._pattern_cache: Dict[Any, Tuple[pikepdf.Dictionary, RGB, float]] = {}
+        self._wm_img_metrics_cache: Dict[Any, Tuple[float, float, float, float, float]] = {}
+        self._wm_smask_alpha_cache: Dict[Any, float] = {}
+        self._wm_font_meta_cache: Dict[Any, Tuple[bool, Optional[Dict[int, float]], float, Dict[int, str]]] = {}
         self._inline_counter = 0
 
     def _reset_caches(self) -> None:
@@ -857,6 +1057,9 @@ class DarkModeConverter:
         self._gs_cache.clear()
         self._shading_cache.clear()
         self._pattern_cache.clear()
+        self._wm_img_metrics_cache.clear()
+        self._wm_smask_alpha_cache.clear()
+        self._wm_font_meta_cache.clear()
         self._inline_counter = 0
 
     @staticmethod
@@ -959,7 +1162,9 @@ class DarkModeConverter:
 
     @staticmethod
     def _decode_xobject_via_pdfium(
-        xobj: pikepdf.Stream, owner_resources: Optional[pikepdf.Dictionary] = None
+        xobj: pikepdf.Stream,
+        owner_resources: Optional[pikepdf.Dictionary] = None,
+        max_dim: Optional[int] = None,
     ) -> Optional[Image.Image]:
         """Render a single Image XObject in isolation via pypdfium2 (bypassing pikepdf unsupported filters)."""
         try:
@@ -991,7 +1196,8 @@ class DarkModeConverter:
 
             doc = pdfium.PdfDocument(buf.getvalue())
             try:
-                scale = min(1.0, 6000.0 / float(max(w, h)))
+                limit_dim = float(max_dim) if max_dim is not None else 6000.0
+                scale = min(1.0, limit_dim / float(max(w, h)))
                 bm = doc[0].render(scale=scale, fill_color=(0, 0, 0, 0))
                 ren = bm.to_pil()
                 bm.close()
@@ -1025,7 +1231,11 @@ class DarkModeConverter:
             return None
 
     def _decode_image_xobject_pil(
-        self, xobj: pikepdf.Stream, owner_resources: Optional[pikepdf.Dictionary] = None, _depth: int = 0
+        self,
+        xobj: pikepdf.Stream,
+        owner_resources: Optional[pikepdf.Dictionary] = None,
+        _depth: int = 0,
+        max_dim: Optional[int] = None,
     ) -> Optional[Image.Image]:
         """Decode Image XObject to PIL.Image safely, routing JBIG2/CCITT EOB=false/JPX SMaskInData & decode errors to PDFium."""
         if _depth > 2 or not isinstance(xobj, pikepdf.Stream):
@@ -1042,12 +1252,12 @@ class DarkModeConverter:
             except Exception:
                 pass
 
-        base_pil = self._decode_xobject_via_pdfium(xobj, owner_resources)
+        base_pil = self._decode_xobject_via_pdfium(xobj, owner_resources, max_dim=max_dim)
         if base_pil is None:
             return None
 
         if isinstance(smask_obj, pikepdf.Stream):
-            sm_pil = self._decode_image_xobject_pil(smask_obj, owner_resources, _depth=_depth + 1)
+            sm_pil = self._decode_image_xobject_pil(smask_obj, owner_resources, _depth=_depth + 1, max_dim=max_dim)
             if sm_pil is not None:
                 sm_l = sm_pil.convert("L")
                 if sm_l.size != base_pil.size:
@@ -1067,12 +1277,14 @@ class DarkModeConverter:
         """Convert input_path PDF and write atomically to output_path."""
         self._reset_caches()
         tmp_path = output_path.with_suffix(".tmp.pdf")
+        wm_tmp_path: Optional[Path] = None
         stats: Dict[str, Any] = {
             "pages": 0,
             "vector_pages": 0,
             "raster_pages": 0,
             "skipped_dark": 0,
             "watermarks_dimmed": 0,
+            "watermarks_removed": 0,
             "pages_enhanced": 0,
             "outlines_added": 0,
             "links_added": 0,
@@ -1098,13 +1310,39 @@ class DarkModeConverter:
                         progress_callback(ProgressUpdate("Scanning watermarks", 0, None))
                     self._prescan_watermarks(pdf)
                     stats["watermarks_dimmed"] = len(self._watermark_objgens)
+                elif self.watermarks == "remove":
+                    if progress_callback is not None:
+                        progress_callback(ProgressUpdate("Scanning watermarks", 0, None))
+                    wm_plan = self._prescan_watermarks_remove(pdf, progress_callback=progress_callback)
+                    if wm_plan.total_targets > 0:
+                        removed_count = self._strip_pdf_watermarks(pdf, wm_plan, progress_callback=progress_callback)
+                        stats["watermarks_removed"] = removed_count
+                        if removed_count > 0:
+                            try:
+                                pdf.remove_unreferenced_resources()
+                            except Exception:
+                                pass
 
                 analyses = [self._analyze_page(page, idx) for idx, page in enumerate(pdf.pages)]
+                all_dark = all(a.is_already_dark for a in analyses)
+                need_pdfium = (not all_dark) and (
+                    self.enhance != "off"
+                    or self.mode == "raster"
+                    or (self.mode == "auto" and any(a.has_unsupported_complex and not a.is_already_dark for a in analyses))
+                )
+
+                pdfium_src_path = str(input_path)
+                pdfium_pw = password
+                if need_pdfium and stats["watermarks_removed"] > 0:
+                    wm_tmp_path = output_path.with_suffix(".wmstrip.tmp.pdf")
+                    pdf.save(wm_tmp_path, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.preserve)
+                    pdfium_src_path = str(wm_tmp_path)
+                    pdfium_pw = None
 
                 enhance_plan = DocumentEnhancePlan(False, False, False, "disabled")
-                if self.enhance != "off" and not all(a.is_already_dark for a in analyses):
+                if self.enhance != "off" and not all_dark:
                     try:
-                        pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
+                        pdfium_doc = pdfium.PdfDocument(pdfium_src_path, password=pdfium_pw)
                     except Exception:
                         pdfium_doc = None
                     if pdfium_doc is not None:
@@ -1141,7 +1379,7 @@ class DarkModeConverter:
                             stats["skipped_dark"] += 1
                         else:
                             if pdfium_doc is None:
-                                pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
+                                pdfium_doc = pdfium.PdfDocument(pdfium_src_path, password=pdfium_pw)
                             self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx, analysis)
                             stats["raster_pages"] += 1
                             if page_plan and page_plan.links:
@@ -1166,7 +1404,7 @@ class DarkModeConverter:
                             stats["skipped_dark"] += 1
                         elif self.mode == "auto" and analysis.has_unsupported_complex:
                             if pdfium_doc is None:
-                                pdfium_doc = pdfium.PdfDocument(str(input_path), password=password)
+                                pdfium_doc = pdfium.PdfDocument(pdfium_src_path, password=pdfium_pw)
                             self._convert_page_via_raster(pdf, page, pdfium_doc, page_idx, analysis)
                             stats["raster_pages"] += 1
                             if page_plan and page_plan.links:
@@ -1222,6 +1460,12 @@ class DarkModeConverter:
                 if enhance_plan.apply_outlines and enhance_plan.outline_items:
                     stats["outlines_added"] = apply_outlines_to_pdf(pdf, enhance_plan.outline_items)
 
+                if self.watermarks == "remove" and stats["watermarks_removed"] > 0:
+                    try:
+                        pdf.remove_unreferenced_resources()
+                    except Exception:
+                        pass
+
                 if progress_callback is not None:
                     progress_callback(ProgressUpdate("Saving PDF", 0, None))
                 pdf.save(tmp_path, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate)
@@ -1231,11 +1475,12 @@ class DarkModeConverter:
         finally:
             if pdfium_doc is not None:
                 pdfium_doc.close()
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+            for p_tmp in (wm_tmp_path, tmp_path):
+                if p_tmp is not None and p_tmp.exists():
+                    try:
+                        p_tmp.unlink()
+                    except OSError:
+                        pass
             self._reset_caches()
 
     def _prescan_watermarks(self, pdf: pikepdf.Pdf) -> None:
@@ -1322,6 +1567,1770 @@ class DarkModeConverter:
             for og, pages_set in img_pages.items():
                 if len(pages_set) >= max(3, int(math.ceil(0.5 * num_pages))) and og in central_large_objs:
                     self._watermark_objgens.add(og)
+
+    @staticmethod
+    def _in_center_visual(vbbox: BBox, vis_w: float, vis_h: float) -> bool:
+        if vis_w <= 0.0 or vis_h <= 0.0:
+            return False
+        cx = 0.5 * (vbbox[0] + vbbox[2])
+        cy = 0.5 * (vbbox[1] + vbbox[3])
+        return (0.15 * vis_w <= cx <= 0.85 * vis_w) and (0.14 * vis_h <= cy <= 0.86 * vis_h)
+
+    def _is_ap_stream_pale_or_translucent(
+        self, ap_stream: pikepdf.Stream, fallback_resources: Optional[pikepdf.Dictionary], _depth: int = 0
+    ) -> bool:
+        """Inspect a /Stamp /AP /N stream to check if its painted appearance is pale (Y>=0.40) or translucent (ca<=0.45)."""
+        if _depth > 3:
+            return False
+        try:
+            insts = pikepdf.parse_content_stream(ap_stream)
+        except Exception:
+            return False
+        ap_res = ap_stream.get("/Resources") or fallback_resources
+        extgs = ap_res.get("/ExtGState") if ap_res else None
+        xobjs = ap_res.get("/XObject") if ap_res else None
+        state = GState(ctm=IDENTITY, clip_bbox=(-1e6, -1e6, 1e6, 1e6))
+        stack: List[GState] = []
+        fmeta = [(False, None, 0.52, {})]
+        fkey = [""]
+        saw_pale_or_translucent = False
+        saw_opaque_dark = False
+        for inst in insts:
+            if isinstance(inst, ContentStreamInlineImage):
+                continue
+            op = str(inst.operator)
+            args = inst.operands
+            if self._apply_nonpaint_state_op(op, args, state, stack, ap_res, fallback_resources, extgs, fmeta, fkey):
+                continue
+            if op in ("f", "F", "f*", "S", "s", "B", "B*", "b", "b*", "Tj", "TJ", "'", '"'):
+                col = state.raw_stroke if op in ("S", "s") else state.raw_fill
+                ca_v = min(state.CA if op in ("S", "s") else state.ca, state.bm_alpha_cap)
+                oy = wcag_luminance(col) if col is not None else 0.0
+                if ca_v <= 0.45 or oy >= 0.40:
+                    saw_pale_or_translucent = True
+                else:
+                    saw_opaque_dark = True
+            elif op == "Do" and args and xobjs and args[0] in xobjs:
+                xo = xobjs[args[0]]
+                if isinstance(xo, pikepdf.Stream) and xo.get("/Subtype") == Name.Image:
+                    ca_v = min(state.ca, state.bm_alpha_cap)
+                    sm_a = self._get_smask_alpha_mean(xo, ap_res)
+                    p02_l, _, _, _, img_a = self._get_wm_image_metrics(xo, ap_res)
+                    if ca_v <= 0.45 or min(sm_a, img_a) <= 0.45 or p02_l >= 0.40:
+                        saw_pale_or_translucent = True
+                    else:
+                        saw_opaque_dark = True
+                elif isinstance(xo, pikepdf.Stream) and xo.get("/Subtype") == Name.Form:
+                    if self._is_ap_stream_pale_or_translucent(xo, ap_res, _depth=_depth + 1):
+                        saw_pale_or_translucent = True
+                    else:
+                        saw_opaque_dark = True
+        return saw_pale_or_translucent and not saw_opaque_dark
+
+    @classmethod
+    def _is_ocg_watermark(cls, oc_obj: Any, visited: Optional[set] = None) -> bool:
+        """Return True iff an /OCG or /OCMD explicitly identifies a watermark layer."""
+        if not isinstance(oc_obj, pikepdf.Dictionary):
+            return False
+        if visited is None:
+            visited = set()
+        og = oc_obj.objgen
+        if og != (0, 0):
+            if og in visited:
+                return False
+            visited.add(og)
+
+        if oc_obj.get("/Type") == Name.OCMD:
+            policy = str(oc_obj.get("/P", "/AnyOn"))
+            if policy in ("/AllOff", "/AnyOff"):
+                return False
+            ve = oc_obj.get("/VE")
+            if isinstance(ve, pikepdf.Array) and len(ve) >= 1:
+                if str(ve[0]) == "/Not":
+                    return False
+                sub_ocgs = [item for item in ve[1:] if isinstance(item, pikepdf.Dictionary)]
+                return bool(sub_ocgs) and all(cls._is_ocg_watermark(g, visited) for g in sub_ocgs)
+            ocgs_raw = oc_obj.get("/OCGs")
+            if isinstance(ocgs_raw, pikepdf.Dictionary):
+                ocgs = [ocgs_raw]
+            elif isinstance(ocgs_raw, pikepdf.Array):
+                ocgs = [g for g in ocgs_raw if isinstance(g, pikepdf.Dictionary)]
+            else:
+                return False
+            return bool(ocgs) and all(cls._is_ocg_watermark(g, visited) for g in ocgs)
+
+        oc_name = str(oc_obj.get("/Name", ""))
+        if oc_name and _WM_OC_NAME_RE.search(oc_name):
+            return True
+        usage = oc_obj.get("/Usage")
+        if isinstance(usage, pikepdf.Dictionary):
+            for key in ("/CreatorInfo", "/PageElement"):
+                sub = usage.get(key)
+                if isinstance(sub, pikepdf.Dictionary) and sub.get("/Subtype") == Name("/Watermark"):
+                    return True
+        return False
+
+    @classmethod
+    def _collect_ocg_objgens(cls, oc_obj: Any, out: set) -> None:
+        if not isinstance(oc_obj, pikepdf.Dictionary):
+            return
+        if oc_obj.get("/Type") == Name.OCMD:
+            ocgs_raw = oc_obj.get("/OCGs")
+            if isinstance(ocgs_raw, pikepdf.Dictionary) and ocgs_raw.objgen != (0, 0):
+                out.add(ocgs_raw.objgen)
+            elif isinstance(ocgs_raw, pikepdf.Array):
+                for g in ocgs_raw:
+                    if isinstance(g, pikepdf.Dictionary) and g.objgen != (0, 0):
+                        out.add(g.objgen)
+        elif oc_obj.objgen != (0, 0):
+            out.add(oc_obj.objgen)
+
+    @classmethod
+    def _is_xobj_explicit_watermark(cls, xobj: pikepdf.Stream) -> bool:
+        if xobj.get("/Subtype2") == Name("/Watermark"):
+            return True
+        pi = xobj.get("/PieceInfo")
+        if isinstance(pi, pikepdf.Dictionary):
+            adbe = pi.get("/ADBE_CompoundType")
+            if isinstance(adbe, pikepdf.Dictionary) and adbe.get("/Private") == Name("/Watermark"):
+                return True
+        oc = xobj.get("/OC")
+        if oc is not None and cls._is_ocg_watermark(oc):
+            return True
+        return False
+
+    @classmethod
+    def _is_bdc_explicit_watermark(
+        cls, op: str, args: Sequence[Any], props_map: Optional[pikepdf.Dictionary]
+    ) -> Tuple[bool, set]:
+        ocgs: set = set()
+        if not args:
+            return False, ocgs
+        tag = args[0]
+        if tag == Name("/Watermark"):
+            return True, ocgs
+        if op == "BMC" or len(args) < 2:
+            return False, ocgs
+        prop_raw = args[1]
+        prop_dict = (
+            prop_raw
+            if isinstance(prop_raw, pikepdf.Dictionary)
+            else (props_map.get(prop_raw) if props_map and isinstance(prop_raw, pikepdf.Name) else None)
+        )
+        if not isinstance(prop_dict, pikepdf.Dictionary):
+            return False, ocgs
+        if tag == Name("/Artifact") and prop_dict.get("/Subtype") == Name("/Watermark"):
+            return True, ocgs
+        if tag == Name("/OC") and cls._is_ocg_watermark(prop_dict):
+            cls._collect_ocg_objgens(prop_dict, ocgs)
+            return True, ocgs
+        return False, ocgs
+
+    @staticmethod
+    def _parse_tounicode_cmap(font_obj: pikepdf.Dictionary) -> Dict[int, str]:
+        tu = font_obj.get("/ToUnicode")
+        if not isinstance(tu, pikepdf.Stream):
+            return {}
+        try:
+            raw_bytes = bytes(tu.read_bytes())
+        except Exception:
+            return {}
+        if len(raw_bytes) > 262_144:
+            return {}
+        text = raw_bytes.decode("latin1", errors="ignore")
+        cmap: Dict[int, str] = {}
+
+        def _hex_to_str(hx: str) -> str:
+            if len(hx) % 2 != 0:
+                hx = "0" + hx
+            try:
+                b = bytes.fromhex(hx)
+                if len(b) >= 2 and len(b) % 2 == 0:
+                    return b.decode("utf-16-be", errors="ignore")
+                return b.decode("latin1", errors="ignore")
+            except Exception:
+                return ""
+
+        for blk in re.findall(r"beginbfchar\s*(.*?)\s*endbfchar", text, flags=re.S):
+            for src_h, dst_h in re.findall(r"<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>", blk):
+                if len(cmap) >= 4096:
+                    break
+                try:
+                    cmap[int(src_h, 16)] = _hex_to_str(dst_h)
+                except ValueError:
+                    pass
+
+        for blk in re.findall(r"beginbfrange\s*(.*?)\s*endbfrange", text, flags=re.S):
+            for s_h, e_h, d_h in re.findall(r"<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>", blk):
+                try:
+                    s_i = int(s_h, 16)
+                    e_i = int(e_h, 16)
+                    d_i = int(d_h, 16)
+                    for off in range(min(256, max(0, e_i - s_i + 1))):
+                        if len(cmap) >= 4096:
+                            break
+                        cmap[s_i + off] = chr(d_i + off)
+                except Exception:
+                    pass
+        return cmap
+
+    def _get_font_wm_meta(
+        self, fname: Any, resources: Optional[pikepdf.Dictionary], parent_resources: Optional[pikepdf.Dictionary]
+    ) -> Tuple[bool, Optional[Dict[int, float]], float, Dict[int, str]]:
+        fobj: Optional[pikepdf.Dictionary] = None
+        for src in (resources, parent_resources):
+            if src and "/Font" in src and isinstance(src["/Font"], pikepdf.Dictionary) and fname in src["/Font"]:
+                cand = src["/Font"][fname]
+                if isinstance(cand, pikepdf.Dictionary):
+                    fobj = cand
+                    break
+        if fobj is None:
+            return (False, None, 0.52, {})
+
+        og = fobj.objgen
+        if og != (0, 0) and og in self._wm_font_meta_cache:
+            return self._wm_font_meta_cache[og]
+
+        enc = str(fobj.get("/Encoding", ""))
+        is_2byte = (fobj.get("/Subtype") == Name.Type0) or (enc in ("/Identity-H", "/Identity-V"))
+        def_w = float(fobj.get("/DW", 600.0 if is_2byte else 520.0)) / 1000.0
+        widths: Optional[Dict[int, float]] = None
+        if "/Widths" in fobj and "/FirstChar" in fobj:
+            try:
+                fc = int(fobj["/FirstChar"])
+                w_arr = fobj["/Widths"]
+                if isinstance(w_arr, pikepdf.Array):
+                    widths = {fc + idx: float(val) / 1000.0 for idx, val in enumerate(w_arr)}
+            except Exception:
+                widths = None
+        cmap = self._parse_tounicode_cmap(fobj)
+        meta = (is_2byte, widths, max(0.20, min(1.2, def_w)), cmap)
+        if og != (0, 0):
+            self._wm_font_meta_cache[og] = meta
+        return meta
+
+    @staticmethod
+    def _decode_text_op_wm(
+        op: str,
+        args: Sequence[Any],
+        font_meta: Tuple[bool, Optional[Dict[int, float]], float, Dict[int, str]],
+        font_size: float,
+        tz: float,
+        font_key: str,
+    ) -> Tuple[float, float, int, str]:
+        is_2byte, widths, def_w, cmap = font_meta
+        raw_chunks: List[bytes] = []
+        tj_adjust_1000 = 0.0
+
+        if op in ("Tj", "'") and args and isinstance(args[0], pikepdf.String):
+            raw_chunks.append(bytes(args[0]))
+        elif op == '"' and len(args) >= 3 and isinstance(args[2], pikepdf.String):
+            raw_chunks.append(bytes(args[2]))
+        elif op == "TJ" and args and isinstance(args[0], pikepdf.Array):
+            for el in args[0]:
+                if isinstance(el, pikepdf.String):
+                    raw_chunks.append(bytes(el))
+                elif isinstance(el, (int, float, Decimal)):
+                    tj_adjust_1000 += float(el)
+
+        adv_1000 = -tj_adjust_1000
+        decoded_parts: List[str] = []
+        n_glyphs = 0
+        raw_all = b"".join(raw_chunks)
+
+        for chunk in raw_chunks:
+            if is_2byte and len(chunk) >= 2:
+                step = 2
+                for i in range(0, len(chunk) - 1, step):
+                    code = (chunk[i] << 8) | chunk[i + 1]
+                    n_glyphs += 1
+                    adv_1000 += (widths.get(code, def_w) if widths else def_w) * 1000.0
+                    if code in cmap:
+                        decoded_parts.append(cmap[code])
+                    elif 32 <= code <= 126:
+                        decoded_parts.append(chr(code))
+            else:
+                for b in chunk:
+                    n_glyphs += 1
+                    adv_1000 += (widths.get(b, def_w) if widths else def_w) * 1000.0
+                    if b in cmap:
+                        decoded_parts.append(cmap[b])
+                    elif 32 <= b <= 126 or b in (9, 10, 13):
+                        decoded_parts.append(chr(b))
+
+        decoded = "".join(decoded_parts)
+        norm = re.sub(r"\s+", " ", decoded).strip()
+        non_ws_chars = len(re.sub(r"\s+", "", decoded))
+        char_count = non_ws_chars if non_ws_chars > 0 else n_glyphs
+        payload_key = norm if norm else f"cid:{font_key}:{raw_all.hex()}"
+        adv_user = max(0.0, adv_1000) * 0.001 * abs(font_size) * (tz / 100.0)
+        return adv_user, adv_1000, char_count, payload_key
+
+    def _get_wm_image_metrics(
+        self, xobj: pikepdf.Stream, owner_resources: Optional[pikepdf.Dictionary]
+    ) -> Tuple[float, float, float, float, float]:
+        og = xobj.objgen
+        if og != (0, 0) and og in self._wm_img_metrics_cache:
+            return self._wm_img_metrics_cache[og]
+        pil_img = self._decode_image_xobject_pil(xobj, owner_resources, max_dim=256)
+        if pil_img is None:
+            res = (0.0, 0.0, 0.0, 0.0, 1.0)
+        else:
+            res = analyze_watermark_image_metrics(pil_img)
+        if og != (0, 0):
+            self._wm_img_metrics_cache[og] = res
+        return res
+
+    def _get_smask_alpha_mean(
+        self, xobj: pikepdf.Stream, owner_resources: Optional[pikepdf.Dictionary]
+    ) -> float:
+        if "/SMask" not in xobj:
+            return 1.0
+        sm_obj = xobj.get("/SMask")
+        if not isinstance(sm_obj, pikepdf.Stream):
+            return 1.0
+        og = sm_obj.objgen
+        if og != (0, 0) and og in self._wm_smask_alpha_cache:
+            return self._wm_smask_alpha_cache[og]
+        mean_a = 1.0
+        try:
+            sm_pil = self._decode_image_xobject_pil(sm_obj, owner_resources, max_dim=256)
+            if sm_pil is not None:
+                mean_a = estimate_smask_nonzero_alpha(sm_pil)
+        except Exception:
+            mean_a = 1.0
+        if og != (0, 0):
+            self._wm_smask_alpha_cache[og] = mean_a
+        return mean_a
+
+    def _apply_nonpaint_state_op(
+        self,
+        op: str,
+        args: Sequence[Any],
+        state: GState,
+        stack: List[GState],
+        resources: Optional[pikepdf.Dictionary],
+        parent_resources: Optional[pikepdf.Dictionary],
+        extgs_map: Optional[pikepdf.Dictionary],
+        font_meta_ref: List[Any],
+        font_key_ref: List[str],
+    ) -> bool:
+        """Apply shared PDF non-painting graphics/text state operators; returns True if handled."""
+        if op == "q":
+            stack.append(state.clone())
+            return True
+        if op == "Q":
+            if stack:
+                prev = stack.pop()
+                # Preserve mutable fields on caller's GState reference
+                state.__dict__.update(prev.__dict__)
+            return True
+        if op == "cm" and len(args) == 6:
+            m = tuple(float(v) for v in args)
+            state.ctm = _mat_mul(m, state.ctm)  # type: ignore
+            return True
+        if op == "w" and args:
+            state.line_width = float(args[0])
+            return True
+        if op == "gs" and args:
+            gname = args[0]
+            if extgs_map and gname in extgs_map:
+                gs_obj = extgs_map[gname]
+                if "/ca" in gs_obj:
+                    state.ca = float(gs_obj["/ca"])
+                if "/CA" in gs_obj:
+                    state.CA = float(gs_obj["/CA"])
+                raw_bm = gs_obj.get("/BM")
+                bm_name: Optional[str] = None
+                if isinstance(raw_bm, pikepdf.Name):
+                    bm_name = str(raw_bm)
+                elif isinstance(raw_bm, pikepdf.Array):
+                    for bitem in raw_bm:
+                        if isinstance(bitem, pikepdf.Name):
+                            bm_name = str(bitem)
+                            break
+                if bm_name is not None:
+                    state.bm_name = bm_name
+                    state.bm_alpha_cap = 0.35 if bm_name in ("/Multiply", "/Darken", "/Screen") else 1.0
+            return True
+        if op == "cs" and args:
+            state.fill_cs = _resolve_colorspace(args[0], resources or parent_resources)
+            return True
+        if op == "CS" and args:
+            state.stroke_cs = _resolve_colorspace(args[0], resources or parent_resources)
+            return True
+        if op == "g" and args:
+            state.fill_cs = ColorSpec("DeviceGray", 1)
+            state.raw_fill = _eval_color_operands(state.fill_cs, args)
+            return True
+        if op == "G" and args:
+            state.stroke_cs = ColorSpec("DeviceGray", 1)
+            state.raw_stroke = _eval_color_operands(state.stroke_cs, args)
+            return True
+        if op == "rg" and len(args) >= 3:
+            state.fill_cs = ColorSpec("DeviceRGB", 3)
+            state.raw_fill = _eval_color_operands(state.fill_cs, args)
+            return True
+        if op == "RG" and len(args) >= 3:
+            state.stroke_cs = ColorSpec("DeviceRGB", 3)
+            state.raw_stroke = _eval_color_operands(state.stroke_cs, args)
+            return True
+        if op == "k" and len(args) >= 4:
+            state.fill_cs = ColorSpec("DeviceCMYK", 4)
+            state.raw_fill = _eval_color_operands(state.fill_cs, args)
+            return True
+        if op == "K" and len(args) >= 4:
+            state.stroke_cs = ColorSpec("DeviceCMYK", 4)
+            state.raw_stroke = _eval_color_operands(state.stroke_cs, args)
+            return True
+        if op in ("sc", "scn"):
+            state.raw_fill = None if state.fill_cs.kind == "Pattern" else _eval_color_operands(state.fill_cs, args)
+            return True
+        if op in ("SC", "SCN"):
+            state.raw_stroke = None if state.stroke_cs.kind == "Pattern" else _eval_color_operands(state.stroke_cs, args)
+            return True
+        if op == "BT":
+            state.tm = IDENTITY
+            state.tlm = IDENTITY
+            return True
+        if op == "Tf" and len(args) >= 2:
+            state.font_size = float(args[1])
+            fname = args[0]
+            font_meta_ref[0] = self._get_font_wm_meta(fname, resources, parent_resources)
+            font_key_ref[0] = str(fname)
+            return True
+        if op == "Tz" and args:
+            state.tz = float(args[0])
+            return True
+        if op == "Tr" and args:
+            state.tr = int(args[0])
+            return True
+        if op == "TL" and args:
+            state.tl = float(args[0])
+            return True
+        if op == "Tm" and len(args) == 6:
+            m = tuple(float(v) for v in args)
+            state.tm = m  # type: ignore
+            state.tlm = m  # type: ignore
+            return True
+        if op in ("Td", "TD") and len(args) >= 2:
+            tx, ty = float(args[0]), float(args[1])
+            if op == "TD":
+                state.tl = -ty
+            state.tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, ty), state.tlm)
+            state.tm = state.tlm
+            return True
+        if op == "T*":
+            state.tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -state.tl), state.tlm)
+            state.tm = state.tlm
+            return True
+        return False
+
+    def _prescan_watermarks_remove(
+        self,
+        pdf: pikepdf.Pdf,
+        progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
+    ) -> _WmPlan:
+        """Two-stage prescan identifying Layer 1-4 PDF watermarks without false positives."""
+        num_pages = len(pdf.pages)
+        plan = _WmPlan()
+
+        img_placements: List[_WmImagePlacement] = []
+        form_placements: List[_WmFormPlacement] = []
+        text_clusters: List[_WmTextCluster] = []
+        bdc_spans: List[_WmBdcSpan] = []
+
+        page_bbox_indices: List[_BBoxIndex] = [_BBoxIndex(cell_size=24.0, tol=1.0) for _ in range(num_pages)]
+        obvious_wm_ids_by_page: List[set[int]] = [set() for _ in range(num_pages)]
+        form_call_links: Dict[Any, List[Tuple[Any, int, pikepdf.Stream]]] = {}
+
+        next_elem_id = 0
+        next_form_call_seq = 0
+
+        def alloc_id() -> int:
+            nonlocal next_elem_id
+            next_elem_id += 1
+            return next_elem_id
+
+        def res_sub(res: Optional[pikepdf.Dictionary], parent_res: Optional[pikepdf.Dictionary], key: str) -> Optional[pikepdf.Dictionary]:
+            if res and key in res and isinstance(res[key], pikepdf.Dictionary):
+                return res[key]
+            if parent_res and key in parent_res and isinstance(parent_res[key], pikepdf.Dictionary):
+                return parent_res[key]
+            return None
+
+        def scan_container(
+            insts: List[Any],
+            container_key: Any,
+            resources: Optional[pikepdf.Dictionary],
+            parent_resources: Optional[pikepdf.Dictionary],
+            init_state: GState,
+            p_idx: int,
+            crop: BBox,
+            crop_area: float,
+            page_rot: int,
+            vis_w: float,
+            vis_h: float,
+            surface_stack: _SurfaceIndex,
+            visited_forms: set,
+            parent_in_layer1: bool,
+        ) -> Tuple[Optional[BBox], bool, bool, float, bool, bool, float, set[int]]:
+            xobjs = res_sub(resources, parent_resources, "/XObject")
+            extgs = res_sub(resources, parent_resources, "/ExtGState")
+            props_map = res_sub(resources, parent_resources, "/Properties")
+            shading_map = res_sub(resources, parent_resources, "/Shading")
+
+            state = init_state.clone()
+            stack: List[GState] = []
+            mc_stack: List[Tuple[bool, Optional[Dict[str, Any]]]] = []
+            font_meta_ref: List[Any] = [(False, None, 0.52, {})]
+            font_key_ref: List[str] = [""]
+
+            pts: List[Tuple[float, float]] = []
+            subpath_count = 0
+            has_curves = False
+            pending_clip = False
+            cur_pt = (0.0, 0.0)
+            subpath_start = (0.0, 0.0)
+
+            painted_vbbox: Optional[BBox] = None
+            has_opaque_fills = False
+            has_strokes = False
+            min_orig_y = 1.0
+            has_diagonal_text = False
+            saw_any_image = False
+            all_images_wm = True
+            inner_eff_ca_max = 0.0
+            inner_content_ids: set[int] = set()
+
+            cur_cluster: Optional[_WmTextCluster] = None
+
+            def flush_cluster() -> None:
+                nonlocal cur_cluster
+                if cur_cluster is not None:
+                    text_clusters.append(cur_cluster)
+                    if cur_cluster.in_layer1 or cur_cluster.eff_ca <= 0.35:
+                        obvious_wm_ids_by_page[p_idx].add(cur_cluster.elem_id)
+                    if not cur_cluster.in_layer1:
+                        page_bbox_indices[p_idx].add(cur_cluster.elem_id, cur_cluster.vbbox)
+                    cur_cluster = None
+
+            def record_painted(vb: BBox) -> None:
+                nonlocal painted_vbbox
+                if vb[2] <= vb[0] or vb[3] <= vb[1]:
+                    return
+                painted_vbbox = vb if painted_vbbox is None else _union_bbox(painted_vbbox, vb)
+
+            def reset_path() -> None:
+                nonlocal pts, subpath_count, has_curves, pending_clip
+                pts = []
+                subpath_count = 0
+                has_curves = False
+                pending_clip = False
+
+            for inst_idx, inst in enumerate(insts):
+                in_wm_bdc = any(flag for flag, _ in mc_stack)
+                cur_layer1 = parent_in_layer1 or in_wm_bdc
+
+                if isinstance(inst, ContentStreamInlineImage):
+                    flush_cluster()
+                    im = inst.iimage
+                    raw_ib = _xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], state.ctm)
+                    bbox = _intersect_bbox(raw_ib, state.clip_bbox)
+                    vb = _to_visual_bbox(bbox, crop, page_rot)
+                    record_painted(vb)
+                    eid = alloc_id()
+                    inner_content_ids.add(eid)
+                    if not cur_layer1:
+                        page_bbox_indices[p_idx].add(eid, vb)
+                        try:
+                            pil_in = im.as_pil_image()
+                            _, mean_l, _, _, _ = analyze_watermark_image_metrics(pil_in)
+                            surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=self.theme.bg, orig_Y=mean_l))
+                        except Exception:
+                            pass
+                    continue
+
+                op = str(inst.operator)
+                args = inst.operands
+
+                if op == "BMC":
+                    flush_cluster()
+                    is_wm_tag, ocgs = self._is_bdc_explicit_watermark(op, args, props_map)
+                    if is_wm_tag and not in_wm_bdc and not parent_in_layer1:
+                        mc_stack.append((
+                            True,
+                            {
+                                "start_idx": inst_idx,
+                                "entry_q": len(stack),
+                                "min_q": len(stack),
+                                "clip_leaked": False,
+                                "ocgs": ocgs,
+                            },
+                        ))
+                    else:
+                        mc_stack.append((False, None))
+                    continue
+
+                if op == "BDC":
+                    flush_cluster()
+                    is_wm_tag, ocgs = self._is_bdc_explicit_watermark(op, args, props_map)
+                    if is_wm_tag and not in_wm_bdc and not parent_in_layer1:
+                        mc_stack.append((
+                            True,
+                            {
+                                "start_idx": inst_idx,
+                                "entry_q": len(stack),
+                                "min_q": len(stack),
+                                "clip_leaked": False,
+                                "ocgs": ocgs,
+                            },
+                        ))
+                    else:
+                        mc_stack.append((False, None))
+                    continue
+
+                if op == "EMC":
+                    flush_cluster()
+                    if mc_stack:
+                        is_wm_tag, span_meta = mc_stack.pop()
+                        if is_wm_tag and span_meta is not None:
+                            bdc_spans.append(
+                                _WmBdcSpan(
+                                    container_key=container_key,
+                                    start_idx=span_meta["start_idx"],
+                                    end_idx=inst_idx,
+                                    min_q_depth=span_meta["min_q"],
+                                    entry_q_depth=span_meta["entry_q"],
+                                    exit_q_depth=len(stack),
+                                    clip_leaked=span_meta["clip_leaked"],
+                                    ocg_objgens=span_meta["ocgs"],
+                                )
+                            )
+                    continue
+
+                if op == "ET":
+                    flush_cluster()
+
+                if self._apply_nonpaint_state_op(op, args, state, stack, resources, parent_resources, extgs, font_meta_ref, font_key_ref):
+                    if op == "Q":
+                        for flag, meta in mc_stack:
+                            if flag and meta is not None:
+                                meta["min_q"] = min(meta["min_q"], len(stack))
+                    continue
+
+                if op == "m" and len(args) >= 2:
+                    cur_pt = (float(args[0]), float(args[1]))
+                    subpath_start = cur_pt
+                    subpath_count += 1
+                    pts.append(cur_pt)
+                elif op == "l" and len(args) >= 2:
+                    cur_pt = (float(args[0]), float(args[1]))
+                    pts.append(cur_pt)
+                elif op == "c" and len(args) >= 6:
+                    has_curves = True
+                    p1, p2, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3])), (float(args[4]), float(args[5]))
+                    pts.extend([p1, p2, p3])
+                    cur_pt = p3
+                elif op == "v" and len(args) >= 4:
+                    has_curves = True
+                    p2, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
+                    pts.extend([cur_pt, p2, p3])
+                    cur_pt = p3
+                elif op == "y" and len(args) >= 4:
+                    has_curves = True
+                    p1, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
+                    pts.extend([p1, p3])
+                    cur_pt = p3
+                elif op == "re" and len(args) >= 4:
+                    x, y, w, h = float(args[0]), float(args[1]), float(args[2]), float(args[3])
+                    subpath_count += 1
+                    pts.extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
+                    cur_pt = (x, y)
+                    subpath_start = cur_pt
+                elif op == "h":
+                    cur_pt = subpath_start
+                elif op in ("W", "W*"):
+                    pending_clip = True
+                elif op == "n":
+                    if pending_clip and pts:
+                        state.clip_bbox = _intersect_bbox(state.clip_bbox, _xf_bbox(pts, state.ctm))
+                        for flag, meta in mc_stack:
+                            if flag and meta is not None and len(stack) <= meta["entry_q"]:
+                                meta["clip_leaked"] = True
+                    reset_path()
+                elif op in ("f", "F", "f*", "S", "s", "B", "B*", "b", "b*"):
+                    if pending_clip and pts:
+                        state.clip_bbox = _intersect_bbox(state.clip_bbox, _xf_bbox(pts, state.ctm))
+                        for flag, meta in mc_stack:
+                            if flag and meta is not None and len(stack) <= meta["entry_q"]:
+                                meta["clip_leaked"] = True
+                    if pts:
+                        raw_bbox = _xf_bbox(pts, state.ctm)
+                        bbox = _intersect_bbox(raw_bbox, state.clip_bbox)
+                        pw, ph = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                        area = pw * ph
+                        vb = _to_visual_bbox(bbox, crop, page_rot)
+                        record_painted(vb)
+                        does_fill = op in ("f", "F", "f*", "B", "B*", "b", "b*")
+                        does_stroke = op in ("S", "s", "B", "B*", "b", "b*")
+                        eff_fill_ca = min(state.ca, state.bm_alpha_cap) * state.group_alpha_mult
+                        eff_str_ca = min(state.CA, state.bm_alpha_cap) * state.group_CA_mult
+
+                        if does_fill and state.raw_fill is not None:
+                            oy = wcag_luminance(state.raw_fill)
+                            min_orig_y = min(min_orig_y, oy)
+                            inner_eff_ca_max = max(inner_eff_ca_max, eff_fill_ca)
+                            if eff_fill_ca > 0.55 and oy < 0.85:
+                                has_opaque_fills = True
+                            if not cur_layer1:
+                                is_thin_ortho = (not has_curves) and subpath_count <= 2 and len(pts) <= 10 and min(pw, ph) <= 2.5 and max(pw, ph) >= 12.0 and area < 400.0
+                                is_surface = (not is_thin_ortho) and ((area >= 400.0) or ((not has_curves) and min(pw, ph) >= 6.0 and area >= 120.0))
+                                if area >= 0.65 * crop_area and oy > 0.80:
+                                    surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=self.theme.bg, orig_Y=1.0))
+                                elif is_surface:
+                                    cx_s = 0.5 * (bbox[0] + bbox[2])
+                                    cy_s = 0.5 * (bbox[1] + bbox[3])
+                                    under = surface_stack.lookup(cx_s, cy_s)
+                                    mapped_f = map_color(state.raw_fill, "surface", self.theme, under.mapped_rgb, under.orig_Y)
+                                    surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=mapped_f, orig_Y=oy))
+                                if area < 0.02 * crop_area or does_stroke or is_thin_ortho:
+                                    eid = alloc_id()
+                                    inner_content_ids.add(eid)
+                                    page_bbox_indices[p_idx].add(eid, vb)
+                        if does_stroke and state.raw_stroke is not None:
+                            has_strokes = True
+                            oys = wcag_luminance(state.raw_stroke)
+                            min_orig_y = min(min_orig_y, oys)
+                            inner_eff_ca_max = max(inner_eff_ca_max, eff_str_ca)
+                            if not cur_layer1:
+                                eid = alloc_id()
+                                inner_content_ids.add(eid)
+                                page_bbox_indices[p_idx].add(eid, vb)
+                    reset_path()
+
+                elif op == "sh" and args and shading_map and args[0] in shading_map:
+                    flush_cluster()
+                    vb = _to_visual_bbox(state.clip_bbox, crop, page_rot)
+                    record_painted(vb)
+
+                elif op in ("Tj", "TJ", "'", '"'):
+                    if op in ("'", '"'):
+                        if op == '"' and len(args) >= 2:
+                            # Standard PDF '"' updates Tw and Tc too (ignored for advance approximation)
+                            pass
+                        state.tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -state.tl), state.tlm)
+                        state.tm = state.tlm
+
+                    adv_user, adv_1000, char_count, payload_key = self._decode_text_op_wm(
+                        op, args, font_meta_ref[0], state.font_size, state.tz, font_key_ref[0]
+                    )
+                    text_ctm = _mat_mul(state.tm, state.ctm)
+                    eff_fs = max(1.0, abs(state.font_size) * 0.5 * (math.hypot(text_ctm[0], text_ctm[1]) + math.hypot(text_ctm[2], text_ctm[3])))
+                    ux = math.hypot(text_ctm[0], text_ctm[1])
+                    cos_t = text_ctm[0] / ux if ux > 1e-6 else 1.0
+                    sin_t = text_ctm[1] / ux if ux > 1e-6 else 0.0
+                    is_diag = (abs(sin_t) > 0.15) and (abs(cos_t) > 0.15)
+
+                    p0 = _xf_pt(0.0, -0.25 * abs(state.font_size), text_ctm)
+                    p1 = _xf_pt(max(adv_user, 0.4 * abs(state.font_size)), -0.25 * abs(state.font_size), text_ctm)
+                    p2 = _xf_pt(max(adv_user, 0.4 * abs(state.font_size)), 0.85 * abs(state.font_size), text_ctm)
+                    p3 = _xf_pt(0.0, 0.85 * abs(state.font_size), text_ctm)
+                    tb_raw = (min(p0[0], p1[0], p2[0], p3[0]), min(p0[1], p1[1], p2[1], p3[1]), max(p0[0], p1[0], p2[0], p3[0]), max(p0[1], p1[1], p2[1], p3[1]))
+                    tb_clipped = _intersect_bbox(tb_raw, state.clip_bbox)
+                    vb = _to_visual_bbox(tb_clipped, crop, page_rot)
+                    record_painted(vb)
+
+                    # Advance text matrix for subsequent Tj calls inside BT..ET
+                    state.tm = _mat_mul((1.0, 0.0, 0.0, 1.0, adv_user, 0.0), state.tm)
+
+                    if state.tr in (3, 7) or cur_layer1:
+                        continue
+
+                    if state.tr in (1, 5):
+                        orig_rgb = state.raw_stroke or (0.0, 0.0, 0.0)
+                        eff_ca = min(state.CA, state.bm_alpha_cap) * state.group_CA_mult
+                    elif state.tr in (2, 6):
+                        orig_rgb = state.raw_fill or (0.0, 0.0, 0.0)
+                        ca_f = min(state.ca, state.bm_alpha_cap) * state.group_alpha_mult
+                        ca_s = min(state.CA, state.bm_alpha_cap) * state.group_CA_mult
+                        eff_ca = max(ca_f, ca_s)
+                    else:
+                        orig_rgb = state.raw_fill or (0.0, 0.0, 0.0)
+                        eff_ca = min(state.ca, state.bm_alpha_cap) * state.group_alpha_mult
+
+                    oy = wcag_luminance(orig_rgb)
+                    min_orig_y = min(min_orig_y, oy)
+                    inner_eff_ca_max = max(inner_eff_ca_max, eff_ca)
+                    if eff_ca > 0.55 and oy < 0.85:
+                        has_opaque_fills = True
+                    if is_diag:
+                        has_diagonal_text = True
+
+                    ax_mid = 0.5 * (tb_clipped[0] + tb_clipped[2])
+                    ay_mid = 0.5 * (tb_clipped[1] + tb_clipped[3])
+                    surf = surface_stack.lookup(ax_mid, ay_mid)
+
+                    if cur_cluster is not None:
+                        gap = max(
+                            0.0,
+                            max(vb[0] - cur_cluster.vbbox[2], cur_cluster.vbbox[0] - vb[2]),
+                            max(vb[1] - cur_cluster.vbbox[3], cur_cluster.vbbox[1] - vb[3]),
+                        )
+                        can_merge = (
+                            cur_cluster.tr == state.tr
+                            and cur_cluster.in_layer1 == cur_layer1
+                            and abs(eff_fs - cur_cluster.eff_fs) <= max(1.0, 0.15 * cur_cluster.eff_fs)
+                            and abs(cos_t - cur_cluster.cos_t) <= 0.05
+                            and abs(sin_t - cur_cluster.sin_t) <= 0.05
+                            and abs(eff_ca - cur_cluster.eff_ca) <= 0.05
+                            and abs(oy - cur_cluster.orig_y) <= 0.06
+                            and gap <= 2.5 * max(eff_fs, 8.0)
+                        )
+                        if can_merge:
+                            cur_cluster.inst_indices.append(inst_idx)
+                            cur_cluster.adv_1000_list.append(adv_1000)
+                            cur_cluster.vbbox = _union_bbox(cur_cluster.vbbox, vb)
+                            cur_cluster.char_count += char_count
+                            if payload_key and not cur_cluster.payload_key.startswith("cid:"):
+                                cur_cluster.payload_key = f"{cur_cluster.payload_key} {payload_key}".strip()
+                            continue
+
+                    flush_cluster()
+                    eid = alloc_id()
+                    inner_content_ids.add(eid)
+                    cur_cluster = _WmTextCluster(
+                        container_key=container_key,
+                        inst_indices=[inst_idx],
+                        adv_1000_list=[adv_1000],
+                        page_idx=p_idx,
+                        vbbox=vb,
+                        eff_fs=eff_fs,
+                        cos_t=cos_t,
+                        sin_t=sin_t,
+                        is_diagonal=is_diag,
+                        eff_ca=eff_ca,
+                        orig_rgb=orig_rgb,
+                        orig_y=oy,
+                        surf_orig_y=surf.orig_Y,
+                        surf_mapped_rgb=surf.mapped_rgb,
+                        payload_key=payload_key,
+                        char_count=char_count,
+                        tr=state.tr,
+                        in_layer1=cur_layer1,
+                        elem_id=eid,
+                    )
+
+                elif op == "Do" and args and xobjs and args[0] in xobjs:
+                    flush_cluster()
+                    xname = args[0]
+                    xobj = xobjs[xname]
+                    sub = xobj.get("/Subtype")
+                    xobj_layer1 = cur_layer1 or self._is_xobj_explicit_watermark(xobj)
+
+                    if sub == Name.Image:
+                        if cur_layer1:
+                            continue
+                        saw_any_image = True
+                        raw_ib = _xf_bbox([(0, 0), (1, 0), (0, 1), (1, 1)], state.ctm)
+                        bbox = _intersect_bbox(raw_ib, state.clip_bbox)
+                        vb = _to_visual_bbox(bbox, crop, page_rot)
+                        record_painted(vb)
+                        cov = _bbox_area(bbox) / crop_area
+                        eff_ca = min(state.ca, state.bm_alpha_cap) * state.group_alpha_mult
+                        is_mask = bool(xobj.get("/ImageMask", False))
+                        eid = alloc_id()
+                        inner_content_ids.add(eid)
+                        icx = 0.5 * (bbox[0] + bbox[2])
+                        icy = 0.5 * (bbox[1] + bbox[3])
+                        surf = surface_stack.lookup(icx, icy)
+
+                        imp = _WmImagePlacement(
+                            container_key=container_key,
+                            inst_idx=inst_idx,
+                            og=xobj.objgen,
+                            page_idx=p_idx,
+                            vbbox=vb,
+                            cov=cov,
+                            in_center=self._in_center_visual(vb, vis_w, vis_h),
+                            eff_ca=eff_ca,
+                            eff_bm=state.bm_name,
+                            is_mask=is_mask,
+                            mask_fill_rgb=state.raw_fill,
+                            surf_orig_y=surf.orig_Y,
+                            in_layer1=xobj_layer1,
+                            elem_id=eid,
+                            res_name=xname,
+                        )
+                        img_placements.append(imp)
+                        if xobj_layer1 or eff_ca <= 0.35:
+                            obvious_wm_ids_by_page[p_idx].add(eid)
+                        if not xobj_layer1:
+                            all_images_wm = False  # Updated in Stage 2 if needed
+                            page_bbox_indices[p_idx].add(eid, vb)
+                            if not is_mask:
+                                _, mean_l, _, _, _ = self._get_wm_image_metrics(xobj, resources or parent_resources)
+                                surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=self.theme.bg, orig_Y=mean_l))
+                        inner_eff_ca_max = max(inner_eff_ca_max, eff_ca)
+                        if eff_ca > 0.55 and not xobj_layer1:
+                            has_opaque_fills = True
+
+                    elif sub == Name.Form and xobj.objgen not in visited_forms:
+                        if cur_layer1:
+                            continue
+                        nonlocal next_form_call_seq
+                        next_form_call_seq += 1
+                        child_ck = ("form_call", xobj.objgen, next_form_call_seq)
+                        visited_forms.add(xobj.objgen)
+                        eid = alloc_id()
+
+                        form_matrix = tuple(float(v) for v in xobj.get("/Matrix", IDENTITY))
+                        eff_ctm = _mat_mul(form_matrix, state.ctm)  # type: ignore
+                        fb = [float(v) for v in xobj.get("/BBox", [0, 0, 612, 792])]
+                        f_pts = [(fb[0], fb[1]), (fb[2], fb[1]), (fb[2], fb[3]), (fb[0], fb[3])]
+                        form_clip = _intersect_bbox(_xf_bbox(f_pts, eff_ctm), state.clip_bbox)
+
+                        child_state = state.clone()
+                        child_state.ctm = eff_ctm
+                        child_state.clip_bbox = form_clip
+                        grp = xobj.get("/Group")
+                        if isinstance(grp, pikepdf.Dictionary) and grp.get("/S") == Name("/Transparency"):
+                            child_state.group_alpha_mult *= min(state.ca, state.bm_alpha_cap)
+                            child_state.group_CA_mult *= min(state.CA, state.bm_alpha_cap)
+                            child_state.ca = 1.0
+                            child_state.CA = 1.0
+                            child_state.bm_alpha_cap = 1.0
+
+                        eff_form_ca = min(state.ca, state.bm_alpha_cap) * state.group_alpha_mult
+                        eff_form_CA = min(state.CA, state.bm_alpha_cap) * state.group_CA_mult
+                        f_res = xobj.get("/Resources")
+                        try:
+                            f_insts = pikepdf.parse_content_stream(xobj)
+                        except Exception:
+                            f_insts = []
+
+                        (
+                            c_pvbox,
+                            c_opaque,
+                            c_strokes,
+                            c_min_y,
+                            c_diag,
+                            c_all_img_wm,
+                            c_in_ca,
+                            c_ids,
+                        ) = scan_container(
+                            insts=f_insts,
+                            container_key=child_ck,
+                            resources=f_res,
+                            parent_resources=resources or parent_resources,
+                            init_state=child_state,
+                            p_idx=p_idx,
+                            crop=crop,
+                            crop_area=crop_area,
+                            page_rot=page_rot,
+                            vis_w=vis_w,
+                            vis_h=vis_h,
+                            surface_stack=surface_stack,
+                            visited_forms=visited_forms,
+                            parent_in_layer1=xobj_layer1,
+                        )
+                        visited_forms.discard(xobj.objgen)
+
+                        pv = c_pvbox if c_pvbox is not None else _to_visual_bbox(form_clip, crop, page_rot)
+                        record_painted(pv)
+                        inner_content_ids.update(c_ids)
+                        has_opaque_fills = has_opaque_fills or c_opaque
+                        has_strokes = has_strokes or c_strokes
+                        min_orig_y = min(min_orig_y, c_min_y)
+                        has_diagonal_text = has_diagonal_text or c_diag
+                        inner_eff_ca_max = max(inner_eff_ca_max, c_in_ca)
+
+                        fp = _WmFormPlacement(
+                            container_key=container_key,
+                            inst_idx=inst_idx,
+                            og=xobj.objgen,
+                            child_ck=child_ck,
+                            page_idx=p_idx,
+                            xobj=xobj,
+                            painted_vbbox=pv,
+                            area=_bbox_area(pv),
+                            in_center=self._in_center_visual(pv, vis_w, vis_h),
+                            eff_ca=eff_form_ca,
+                            eff_CA=eff_form_CA,
+                            has_opaque_fills=c_opaque,
+                            has_strokes=c_strokes,
+                            min_orig_y=c_min_y,
+                            has_diagonal_text=c_diag,
+                            all_images_wm=c_all_img_wm,
+                            inner_eff_ca_max=c_in_ca,
+                            in_layer1=xobj_layer1,
+                            elem_id=eid,
+                            inner_content_ids=c_ids,
+                            res_name=xname,
+                        )
+                        form_placements.append(fp)
+                        form_call_links.setdefault(container_key, []).append((child_ck, inst_idx, xobj))
+                        if xobj_layer1 or eff_form_ca <= 0.35:
+                            obvious_wm_ids_by_page[p_idx].update(c_ids)
+                            obvious_wm_ids_by_page[p_idx].add(eid)
+
+            flush_cluster()
+            if not saw_any_image:
+                all_images_wm = False
+            return (
+                painted_vbbox,
+                has_opaque_fills,
+                has_strokes,
+                min_orig_y,
+                has_diagonal_text,
+                all_images_wm,
+                inner_eff_ca_max,
+                inner_content_ids,
+            )
+
+        # Stage 1: Collect placements & content indices across all pages
+        for p_idx, page in enumerate(pdf.pages):
+            if progress_callback is not None and (p_idx == 0 or (p_idx + 1) % 10 == 0 or p_idx + 1 == num_pages):
+                progress_callback(ProgressUpdate("Scanning watermarks", p_idx + 1, num_pages))
+            crop, union_box = _get_page_boxes(page)
+            crop_area = max(1.0, _bbox_area(crop))
+            page_rot = int(page.get("/Rotate", 0)) % 360
+            vis_w, vis_h = _visual_dims(crop, page_rot)
+            page_res = _effective_resources(page)
+            surf_idx = _SurfaceIndex(PaintedSurface(bbox=union_box, mapped_rgb=self.theme.bg, orig_Y=1.0))
+
+            try:
+                insts = pikepdf.parse_content_stream(page)
+            except Exception:
+                insts = []
+            scan_container(
+                insts=insts,
+                container_key=("page", p_idx),
+                resources=page_res,
+                parent_resources=page_res,
+                init_state=GState(ctm=IDENTITY, clip_bbox=union_box),
+                p_idx=p_idx,
+                crop=crop,
+                crop_area=crop_area,
+                page_rot=page_rot,
+                vis_w=vis_w,
+                vis_h=vis_h,
+                surface_stack=surf_idx,
+                visited_forms=set(),
+                parent_in_layer1=False,
+            )
+
+            # Layer 1 Annotations (/Watermark and watermark-like /Stamp + linked /Popup)
+            annots = page.get("/Annots")
+            if isinstance(annots, pikepdf.Array):
+                rm_ann_indices: set[int] = set()
+                rm_ann_objgens: set = set()
+                rm_count_p = 0
+                for a_idx, annot in enumerate(annots):
+                    if not isinstance(annot, pikepdf.Dictionary):
+                        continue
+                    sub = str(annot.get("/Subtype", ""))
+                    is_wm_ann = False
+                    if sub == "/Watermark":
+                        is_wm_ann = True
+                    elif sub == "/Stamp":
+                        aname = str(annot.get("/Name", "")).lstrip("/")
+                        asubj = str(annot.get("/Subj", ""))
+                        acont = str(annot.get("/Contents", ""))
+                        ca_val = float(annot.get("/CA", 1.0))
+                        if (
+                            _WM_STAMP_RE.search(aname)
+                            or _WM_STAMP_RE.search(asubj)
+                            or _WM_STAMP_RE.search(acont)
+                            or ca_val <= 0.45
+                        ):
+                            is_wm_ann = True
+                        elif "/Rect" in annot and len(annot["/Rect"]) >= 4:
+                            ar = _intersect_bbox(_norm_box(annot["/Rect"]), crop)
+                            va = _to_visual_bbox(ar, crop, page_rot)
+                            if self._in_center_visual(va, vis_w, vis_h) and _bbox_area(ar) >= 0.12 * crop_area:
+                                ap_n = annot.get("/AP", {}).get("/N") if isinstance(annot.get("/AP"), pikepdf.Dictionary) else None
+                                if isinstance(ap_n, pikepdf.Stream) and self._is_ap_stream_pale_or_translucent(
+                                    ap_n, _effective_resources(page)
+                                ):
+                                    is_wm_ann = True
+                    if is_wm_ann:
+                        rm_ann_indices.add(a_idx)
+                        rm_count_p += 1
+                        if annot.objgen != (0, 0):
+                            rm_ann_objgens.add(annot.objgen)
+                        pop = annot.get("/Popup")
+                        if isinstance(pop, pikepdf.Dictionary) and pop.objgen != (0, 0):
+                            rm_ann_objgens.add(pop.objgen)
+                if rm_ann_indices:
+                    for a_idx, annot in enumerate(annots):
+                        if not isinstance(annot, pikepdf.Dictionary) or a_idx in rm_ann_indices:
+                            continue
+                        if annot.get("/Subtype") == Name.Popup:
+                            par = annot.get("/Parent")
+                            if isinstance(par, pikepdf.Dictionary) and par.objgen in rm_ann_objgens:
+                                rm_ann_indices.add(a_idx)
+                        if annot.objgen != (0, 0) and annot.objgen in rm_ann_objgens:
+                            rm_ann_indices.add(a_idx)
+                    plan.annot_remove_by_page[p_idx] = rm_ann_indices
+                    plan.annot_count_by_page[p_idx] = rm_count_p
+
+        # Stage 2: Resolve candidates with cross-page repetition & content-overlap checks
+        rep_thresh = max(2, int(math.ceil(0.5 * num_pages))) if num_pages >= 2 else 999999
+
+        img_pages_map: Dict[Any, set[int]] = {}
+        img_by_container: Dict[Any, List[_WmImagePlacement]] = {}
+        for ip in img_placements:
+            img_pages_map.setdefault(ip.og, set()).add(ip.page_idx)
+            img_by_container.setdefault(ip.container_key, []).append(ip)
+
+        form_pages_map: Dict[Any, set[int]] = {}
+        for fp in form_placements:
+            form_pages_map.setdefault(fp.og, set()).add(fp.page_idx)
+
+        def _text_sig(tc: _WmTextCluster) -> Tuple[Any, ...]:
+            vcx = round(0.5 * (tc.vbbox[0] + tc.vbbox[2]), 0)
+            vcy = round(0.5 * (tc.vbbox[1] + tc.vbbox[3]), 0)
+            ang = round(math.degrees(math.atan2(tc.sin_t, tc.cos_t)), 0)
+            return (tc.payload_key, vcx, vcy, round(tc.eff_fs, 0), ang)
+
+        text_sig_pages: Dict[Tuple[Any, ...], set[int]] = {}
+        for tc in text_clusters:
+            text_sig_pages.setdefault(_text_sig(tc), set()).add(tc.page_idx)
+
+        # Build quick og -> (xobj, owner_res) lookup recursively across pages & nested Forms
+        xobj_lookup: Dict[Any, Tuple[pikepdf.Stream, Optional[pikepdf.Dictionary]]] = {}
+        x_visited: set = set()
+
+        def _collect_xobjs(res_d: Optional[pikepdf.Dictionary], fallback_res: Optional[pikepdf.Dictionary]) -> None:
+            if not res_d or "/XObject" not in res_d or not isinstance(res_d["/XObject"], pikepdf.Dictionary):
+                return
+            for xv in res_d["/XObject"].values():
+                if not isinstance(xv, pikepdf.Stream):
+                    continue
+                xobj_lookup.setdefault(xv.objgen, (xv, res_d or fallback_res))
+                if xv.get("/Subtype") == Name.Form and xv.objgen not in x_visited:
+                    x_visited.add(xv.objgen)
+                    _collect_xobjs(xv.get("/Resources"), res_d or fallback_res)
+
+        for page in pdf.pages:
+            p_res = _effective_resources(page)
+            _collect_xobjs(p_res, p_res)
+
+        wm_img_keys: set[Tuple[Any, int]] = set()
+        for ip in img_placements:
+            if ip.in_layer1:
+                wm_img_keys.add((ip.container_key, ip.inst_idx))
+                continue
+
+            if ip.is_mask:
+                p02_l = wcag_luminance(ip.mask_fill_rgb) if ip.mask_fill_rgb is not None else 0.0
+                white_fr = 1.0
+                sm_alpha = 1.0
+            else:
+                xo_pair = xobj_lookup.get(ip.og)
+                if xo_pair is not None:
+                    xobj_s, o_res = xo_pair
+                    sm_alpha = self._get_smask_alpha_mean(xobj_s, o_res)
+                    need_px = (
+                        sm_alpha <= 0.55
+                        or len(img_pages_map.get(ip.og, ())) >= rep_thresh
+                        or (ip.eff_bm in ("/Multiply", "/Darken") and ip.in_center and ip.cov >= 0.10)
+                    )
+                    if need_px:
+                        p02_l, _, _, white_fr, img_nz_a = self._get_wm_image_metrics(xobj_s, o_res)
+                        sm_alpha = min(sm_alpha, img_nz_a)
+                    else:
+                        p02_l, white_fr = 0.0, 0.0
+                else:
+                    p02_l, white_fr, sm_alpha = 0.0, 0.0, 1.0
+
+            excl = obvious_wm_ids_by_page[ip.page_idx] | {ip.elem_id}
+            overlaps_body = page_bbox_indices[ip.page_idx].overlaps(ip.vbbox, excl)
+            rep_img = num_pages >= 2 and len(img_pages_map.get(ip.og, ())) >= rep_thresh
+
+            is_wm = False
+            if ip.eff_ca <= 0.30 and (ip.cov >= 0.03 or ip.in_center or sm_alpha <= 0.35):
+                is_wm = True
+            elif sm_alpha <= 0.35:
+                is_wm = True
+            elif sm_alpha <= 0.55 and ip.cov >= 0.10 and ip.in_center and (rep_img or p02_l >= 0.45 or overlaps_body):
+                is_wm = True
+            elif rep_img and ip.cov >= 0.15 and ip.in_center and (
+                sm_alpha <= 0.55
+                or ip.eff_ca <= 0.55
+                or (p02_l >= 0.55 and white_fr >= 0.40 and (overlaps_body or ip.eff_bm in ("/Multiply", "/Darken")))
+            ):
+                is_wm = True
+            elif (
+                ip.cov >= 0.10
+                and ip.cov < 0.85
+                and ip.in_center
+                and overlaps_body
+                and ip.eff_bm in ("/Multiply", "/Darken")
+                and p02_l >= 0.50
+                and white_fr >= 0.40
+            ):
+                is_wm = True
+
+            if is_wm:
+                wm_img_keys.add((ip.container_key, ip.inst_idx))
+
+        # Update all_images_wm on Form placements
+        form_all_imgs_wm: Dict[Any, bool] = {}
+        for ck, imps in img_by_container.items():
+            form_all_imgs_wm[ck] = bool(imps) and all((imp.container_key, imp.inst_idx) in wm_img_keys for imp in imps)
+
+        # Evaluate Form placements (Layers 1 & 3)
+        removed_form_cks: set[Any] = set()
+        for fp in form_placements:
+            crop_p, _ = _get_page_boxes(pdf.pages[fp.page_idx])
+            crop_area_p = max(1.0, _bbox_area(crop_p))
+            excl = obvious_wm_ids_by_page[fp.page_idx] | fp.inner_content_ids | {fp.elem_id}
+            overlaps_body = page_bbox_indices[fp.page_idx].overlaps(fp.painted_vbbox, excl)
+            rep_form = num_pages >= 2 and len(form_pages_map.get(fp.og, ())) >= rep_thresh
+            all_imgs_wm_here = form_all_imgs_wm.get(fp.child_ck, fp.all_images_wm)
+
+            is_wm = False
+            if fp.in_layer1:
+                is_wm = True
+            elif (fp.eff_ca <= 0.30 or (fp.eff_CA <= 0.30 and fp.has_strokes and not fp.has_opaque_fills)) and fp.area >= 0.05 * crop_area_p:
+                is_wm = True
+            elif (
+                0.30 < fp.eff_ca <= 0.55
+                and fp.in_center
+                and fp.area >= 0.08 * crop_area_p
+                and (rep_form or overlaps_body or (fp.has_diagonal_text and fp.min_orig_y >= 0.40))
+            ):
+                is_wm = True
+            elif (
+                rep_form
+                and (0.06 * crop_area_p <= fp.area < 0.85 * crop_area_p)
+                and fp.in_center
+                and (
+                    fp.inner_eff_ca_max <= 0.55
+                    or fp.min_orig_y >= 0.35
+                    or fp.has_diagonal_text
+                    or (all_imgs_wm_here and not fp.has_opaque_fills and not fp.has_strokes)
+                )
+            ):
+                is_wm = True
+
+            if is_wm:
+                plan.do_strip_keys.add((fp.container_key, fp.inst_idx))
+                removed_form_cks.add(fp.child_ck)
+
+        # Evaluate TextClusters (Layers 1 & 4)
+        for tc in text_clusters:
+            if tc.in_layer1:
+                for idx in tc.inst_indices:
+                    plan.text_strip_keys.add((tc.container_key, idx))
+                plan.text_cluster_count_by_container[tc.container_key] = plan.text_cluster_count_by_container.get(tc.container_key, 0) + 1
+                continue
+
+            crop_p, _ = _get_page_boxes(pdf.pages[tc.page_idx])
+            vis_w_p, vis_h_p = _visual_dims(crop_p, int(pdf.pages[tc.page_idx].get("/Rotate", 0)) % 360)
+            in_ctr = self._in_center_visual(tc.vbbox, vis_w_p, vis_h_p)
+            excl = obvious_wm_ids_by_page[tc.page_idx] | {tc.elem_id}
+            overlaps_body = page_bbox_indices[tc.page_idx].overlaps(tc.vbbox, excl)
+            rep_txt = num_pages >= 2 and len(text_sig_pages.get(_text_sig(tc), ())) >= rep_thresh
+
+            is_wm = False
+            if tc.surf_orig_y >= 0.45:
+                if tc.eff_ca <= 0.35 and (
+                    tc.is_diagonal or tc.eff_fs >= 22.0 or (in_ctr and overlaps_body) or rep_txt
+                ):
+                    is_wm = True
+                elif tc.is_diagonal and (tc.eff_fs >= 20.0 or rep_txt) and (tc.orig_y >= 0.30 or tc.eff_ca <= 0.55):
+                    is_wm = True
+                elif (
+                    tc.eff_fs >= 24.0
+                    and in_ctr
+                    and tc.char_count >= 4
+                    and (tc.orig_y >= 0.42 or tc.eff_ca <= 0.45)
+                    and (overlaps_body or rep_txt)
+                ):
+                    is_wm = True
+                elif (
+                    rep_txt
+                    and in_ctr
+                    and (tc.orig_y >= 0.42 or tc.eff_ca <= 0.45)
+                    and (tc.eff_fs >= 14.0 or overlaps_body)
+                ):
+                    is_wm = True
+            else:
+                # Already-dark surface guard: preserve bright banner ink, remove low-contrast / low-alpha watermarks
+                if tc.eff_ca <= 0.35:
+                    is_wm = True
+                else:
+                    cr = wcag_contrast(tc.orig_rgb, tc.surf_mapped_rgb)
+                    if cr < 5.0 and ((tc.is_diagonal and tc.eff_fs >= 20.0) or (rep_txt and in_ctr and overlaps_body)):
+                        is_wm = True
+
+            if is_wm:
+                for idx, adv in zip(tc.inst_indices, tc.adv_1000_list):
+                    plan.text_strip_keys.add((tc.container_key, idx))
+                    plan.text_adv_map[(tc.container_key, idx)] = adv
+                plan.text_cluster_count_by_container[tc.container_key] = plan.text_cluster_count_by_container.get(tc.container_key, 0) + 1
+
+        # Add non-Form-removed Image Do keys & BDC spans into plan
+        for ck, idx in wm_img_keys:
+            plan.do_strip_keys.add((ck, idx))
+        for sp in bdc_spans:
+            plan.bdc_spans_by_container.setdefault(sp.container_key, []).append(sp)
+            plan.removed_ocg_objgens.update(sp.ocg_objgens)
+
+        # Compute recursive stripped signatures for kept Forms
+        sig_memo: Dict[Any, Any] = {}
+
+        def compute_ck_sig(ck: Any) -> Any:
+            if ck in sig_memo:
+                return sig_memo[ck]
+            if ck in removed_form_cks:
+                sig_memo[ck] = None
+                return None
+            do_i = tuple(sorted(idx for c, idx in plan.do_strip_keys if c == ck))
+            tx_i = tuple(sorted(idx for c, idx in plan.text_strip_keys if c == ck))
+            bd_i = tuple(sorted((s.start_idx, s.end_idx, s.balanced) for s in plan.bdc_spans_by_container.get(ck, ())))
+            child_sigs: List[Tuple[int, Any]] = []
+            for child_ck, do_idx, child_xobj in form_call_links.get(ck, ()):
+                if (ck, do_idx) in plan.do_strip_keys:
+                    continue
+                csig = compute_ck_sig(child_ck)
+                if csig is not None:
+                    plan.kept_form_calls[(ck, do_idx)] = (child_xobj, child_ck, csig)
+                    child_sigs.append((do_idx, csig))
+            if not do_i and not tx_i and not bd_i and not child_sigs:
+                sig_memo[ck] = None
+                return None
+            sig = (do_i, tx_i, bd_i, tuple(sorted(child_sigs)))
+            sig_memo[ck] = sig
+            return sig
+
+        for p_idx in range(num_pages):
+            compute_ck_sig(("page", p_idx))
+
+        plan.total_targets = (
+            len(plan.do_strip_keys)
+            + len(plan.text_strip_keys)
+            + sum(len(v) for v in plan.bdc_spans_by_container.values())
+            + len(plan.kept_form_calls)
+            + sum(plan.annot_count_by_page.values())
+        )
+        return plan
+
+    def _strip_stream_watermarks(
+        self,
+        pdf: pikepdf.Pdf,
+        insts: List[Any],
+        container_key: Any,
+        resources: Optional[pikepdf.Dictionary],
+        parent_resources: Optional[pikepdf.Dictionary],
+        plan: _WmPlan,
+        form_clone_cache: Dict[Any, pikepdf.Stream],
+        visited_forms: set,
+    ) -> Tuple[List[Any], int, bool]:
+        """Strip targeted watermarks from an instruction sequence safely; returns (new_insts, removed_count, modified)."""
+        spans = sorted(plan.bdc_spans_by_container.get(container_key, ()), key=lambda s: s.start_idx)
+        span_by_start = {s.start_idx: s for s in spans}
+        has_do = any(c == container_key for c, _ in plan.do_strip_keys)
+        has_tx = any(c == container_key for c, _ in plan.text_strip_keys)
+        has_kf = any(c == container_key for c, _ in plan.kept_form_calls)
+        if not spans and not has_do and not has_tx and not has_kf:
+            return insts, 0, False
+
+        _PERSISTENT_STATE_OPS = frozenset({
+            "rg", "RG", "g", "G", "k", "K", "cs", "CS", "sc", "scn", "SC", "SCN",
+            "gs", "w", "Tr", "Tf", "TL", "Tc", "Tw", "Tz", "Ts", "i", "j", "J", "M", "d", "ri",
+        })
+        _TEXT_SHOW_OPS = frozenset({"Tj", "TJ", "'", '"'})
+        _TEXT_POS_BREAK_OPS = frozenset({"Td", "TD", "Tm", "T*", "ET"})
+
+        out: List[Any] = []
+        removed_count = 0
+        modified = False
+        removed_xobj_names: set = set()
+        removed_prop_names: set = set()
+        kept_xobj_names: set = set()
+        kept_prop_names: set = set()
+
+        idx = 0
+        n_inst = len(insts)
+        in_unbal_span_end: Optional[int] = None
+        unbal_path_buf: List[Any] = []
+        unbal_pending_clip = False
+
+        # BT..ET lookahead helper
+        while idx < n_inst:
+            inst = insts[idx]
+
+            # 1) Balanced BDC/BMC..EMC removal
+            if idx in span_by_start and in_unbal_span_end is None:
+                sp = span_by_start[idx]
+                if len(inst.operands) >= 2 and inst.operands[0] == Name.OC and isinstance(inst.operands[1], pikepdf.Name):
+                    removed_prop_names.add(inst.operands[1])
+                if sp.balanced:
+                    # Collect any Do names inside removed span for pruning check
+                    for k_i in range(sp.start_idx, sp.end_idx + 1):
+                        ki = insts[k_i]
+                        if not isinstance(ki, ContentStreamInlineImage) and str(ki.operator) == "Do" and ki.operands:
+                            removed_xobj_names.add(ki.operands[0])
+                    idx = sp.end_idx + 1
+                    removed_count += 1
+                    modified = True
+                    continue
+                else:
+                    in_unbal_span_end = sp.end_idx
+                    removed_count += 1
+                    modified = True
+                    idx += 1
+                    continue
+
+            if in_unbal_span_end is not None:
+                if idx == in_unbal_span_end:
+                    in_unbal_span_end = None
+                    unbal_path_buf = []
+                    unbal_pending_clip = False
+                    idx += 1
+                    continue
+                if isinstance(inst, ContentStreamInlineImage):
+                    idx += 1
+                    continue
+                uop = str(inst.operator)
+                if uop in ("m", "l", "c", "v", "y", "re", "h"):
+                    unbal_path_buf.append(inst)
+                    idx += 1
+                    continue
+                if uop in ("W", "W*"):
+                    unbal_pending_clip = True
+                    unbal_path_buf.append(inst)
+                    idx += 1
+                    continue
+                if uop == "n":
+                    if unbal_pending_clip:
+                        out.extend(unbal_path_buf)
+                        out.append(inst)
+                    unbal_path_buf = []
+                    unbal_pending_clip = False
+                    idx += 1
+                    continue
+                if uop in ("f", "F", "f*", "S", "s", "B", "B*", "b", "b*"):
+                    if unbal_pending_clip:
+                        out.extend(unbal_path_buf)
+                        out.append(ContentStreamInstruction([], Operator("n")))
+                    unbal_path_buf = []
+                    unbal_pending_clip = False
+                    idx += 1
+                    continue
+                if uop in _TEXT_SHOW_OPS or uop in ("Do", "sh"):
+                    if uop == "Do" and inst.operands:
+                        removed_xobj_names.add(inst.operands[0])
+                    idx += 1
+                    continue
+                out.append(inst)
+                idx += 1
+                continue
+
+            if isinstance(inst, ContentStreamInlineImage):
+                out.append(inst)
+                idx += 1
+                continue
+
+            op = str(inst.operator)
+            args = inst.operands
+
+            # 2) Track kept /Properties for safe pruning
+            if op == "BDC" and len(args) >= 2 and isinstance(args[1], pikepdf.Name):
+                kept_prop_names.add(args[1])
+
+            # 3) Do (Image or Form)
+            if op == "Do" and args:
+                xname = args[0]
+                if (container_key, idx) in plan.do_strip_keys:
+                    removed_xobj_names.add(xname)
+                    removed_count += 1
+                    modified = True
+                    idx += 1
+                    continue
+                if (container_key, idx) in plan.kept_form_calls:
+                    orig_xobj, child_ck, csig = plan.kept_form_calls[(container_key, idx)]
+                    cache_k = (orig_xobj.objgen, csig)
+                    if cache_k in form_clone_cache:
+                        cloned_form = form_clone_cache[cache_k]
+                    elif orig_xobj.objgen not in visited_forms:
+                        visited_forms.add(orig_xobj.objgen)
+                        form_copy = pdf.make_indirect(copy.copy(orig_xobj))
+                        orig_f_res = orig_xobj.get("/Resources")
+                        cloned_f_res = _clone_resource_dict(orig_f_res) if orig_f_res is not None else None
+                        try:
+                            f_insts = pikepdf.parse_content_stream(orig_xobj)
+                        except Exception:
+                            f_insts = []
+                        new_f_insts, f_rm, f_mod = self._strip_stream_watermarks(
+                            pdf=pdf,
+                            insts=f_insts,
+                            container_key=child_ck,
+                            resources=cloned_f_res,
+                            parent_resources=resources or parent_resources,
+                            plan=plan,
+                            form_clone_cache=form_clone_cache,
+                            visited_forms=visited_forms,
+                        )
+                        visited_forms.discard(orig_xobj.objgen)
+                        if f_mod:
+                            form_copy.write(pikepdf.unparse_content_stream(new_f_insts))
+                            if cloned_f_res is not None:
+                                form_copy[Name.Resources] = cloned_f_res
+                            removed_count += f_rm
+                        cloned_form = form_copy
+                        form_clone_cache[cache_k] = cloned_form
+                    else:
+                        cloned_form = form_clone_cache[cache_k]
+
+                    # Bind unique non-colliding XObject key if resources exist
+                    if resources is not None:
+                        if "/XObject" not in resources:
+                            resources[Name.XObject] = pikepdf.Dictionary()
+                        xmap = resources["/XObject"]
+                        new_xname = Name(f"{xname}_wmc{idx}")
+                        while new_xname in xmap:
+                            new_xname = Name(f"{new_xname}_1")
+                        xmap[new_xname] = cloned_form
+                        kept_xobj_names.add(new_xname)
+                        removed_xobj_names.add(xname)
+                        out.append(ContentStreamInstruction([new_xname], Operator("Do")))
+                        modified = True
+                    else:
+                        kept_xobj_names.add(xname)
+                        out.append(inst)
+                    idx += 1
+                    continue
+
+                kept_xobj_names.add(xname)
+                out.append(inst)
+                idx += 1
+                continue
+
+            # 4) BT .. ET block handling for Layer 4 text removal
+            if op == "BT":
+                bt_end = idx + 1
+                while bt_end < n_inst:
+                    b_inst = insts[bt_end]
+                    if not isinstance(b_inst, ContentStreamInlineImage) and str(b_inst.operator) == "ET":
+                        break
+                    bt_end += 1
+                if bt_end >= n_inst:
+                    out.append(inst)
+                    idx += 1
+                    continue
+
+                has_removed_in_bt = any(
+                    (container_key, k_i) in plan.text_strip_keys for k_i in range(idx + 1, bt_end)
+                )
+                if not has_removed_in_bt:
+                    out.extend(insts[idx : bt_end + 1])
+                    idx = bt_end + 1
+                    continue
+
+                modified = True
+                # Check surviving text-show ops & persistent state ops inside BT..ET
+                surviving_shows: set[int] = set()
+                has_persistent_state = False
+                for k_i in range(idx + 1, bt_end):
+                    bi = insts[k_i]
+                    if isinstance(bi, ContentStreamInlineImage):
+                        continue
+                    bop = str(bi.operator)
+                    if bop in _TEXT_SHOW_OPS and (container_key, k_i) not in plan.text_strip_keys:
+                        surviving_shows.add(k_i)
+                    elif bop in _PERSISTENT_STATE_OPS:
+                        has_persistent_state = True
+
+                if not surviving_shows and not has_persistent_state:
+                    idx = bt_end + 1
+                    continue
+
+                out.append(inst)  # BT
+                for k_i in range(idx + 1, bt_end):
+                    bi = insts[k_i]
+                    if isinstance(bi, ContentStreamInlineImage):
+                        out.append(bi)
+                        continue
+                    bop = str(bi.operator)
+                    bargs = bi.operands
+                    if bop in _TEXT_SHOW_OPS and (container_key, k_i) in plan.text_strip_keys:
+                        has_later_surviving = any(s_i > k_i for s_i in surviving_shows)
+                        if bop == '"':
+                            if len(bargs) >= 2:
+                                out.append(ContentStreamInstruction([bargs[0]], Operator("Tw")))
+                                out.append(ContentStreamInstruction([bargs[1]], Operator("Tc")))
+                            if has_later_surviving:
+                                out.append(ContentStreamInstruction([], Operator("T*")))
+                        elif bop == "'":
+                            if has_later_surviving:
+                                out.append(ContentStreamInstruction([], Operator("T*")))
+                        else:
+                            # If directly followed by another surviving Tj/TJ before Td/TD/Tm/T*/ET, preserve horizontal advance
+                            next_is_immediate_show = False
+                            for m_i in range(k_i + 1, bt_end):
+                                mi = insts[m_i]
+                                if isinstance(mi, ContentStreamInlineImage):
+                                    continue
+                                mop = str(mi.operator)
+                                if mop in _TEXT_POS_BREAK_OPS:
+                                    break
+                                if mop in _TEXT_SHOW_OPS:
+                                    if m_i in surviving_shows:
+                                        next_is_immediate_show = True
+                                    break
+                            if next_is_immediate_show:
+                                adv1000 = plan.text_adv_map.get((container_key, k_i), 0.0)
+                                if adv1000 > 0.01:
+                                    out.append(
+                                        ContentStreamInstruction(
+                                            [pikepdf.Array([_fmt(-adv1000)])],
+                                            Operator("TJ"),
+                                        )
+                                    )
+                    elif not surviving_shows:
+                        # Only emit persistent state ops if no text-show ops survive at all
+                        if bop in _PERSISTENT_STATE_OPS:
+                            out.append(bi)
+                    else:
+                        out.append(bi)
+
+                out.append(insts[bt_end])  # ET
+                idx = bt_end + 1
+                continue
+
+            out.append(inst)
+            idx += 1
+
+        removed_count += plan.text_cluster_count_by_container.get(container_key, 0)
+
+        # Prune unreferenced /XObject and /Properties keys directly from cloned resources
+        if modified and resources is not None:
+            if "/XObject" in resources and isinstance(resources["/XObject"], pikepdf.Dictionary):
+                for rn in removed_xobj_names:
+                    if rn not in kept_xobj_names and rn in resources["/XObject"]:
+                        del resources["/XObject"][rn]
+            if "/Properties" in resources and isinstance(resources["/Properties"], pikepdf.Dictionary):
+                for pn in removed_prop_names:
+                    if pn not in kept_prop_names and pn in resources["/Properties"]:
+                        del resources["/Properties"][pn]
+
+        return out, removed_count, modified
+
+    @staticmethod
+    def _prune_watermark_ocgs(pdf: pikepdf.Pdf, candidate_ogs: set) -> None:
+        if not candidate_ogs:
+            return
+        ocp = pdf.Root.get("/OCProperties")
+        if not isinstance(ocp, pikepdf.Dictionary):
+            return
+
+        # Confirm candidate OCGs are no longer referenced in surviving page/Form /Properties or /XObject /OC
+        still_used: set = set()
+        for page in pdf.pages:
+            res = _effective_resources(page)
+            if not res:
+                continue
+            for sub_key in ("/Properties", "/XObject"):
+                sub = res.get(sub_key)
+                if not isinstance(sub, pikepdf.Dictionary):
+                    continue
+                for val in sub.values():
+                    if isinstance(val, pikepdf.Dictionary) and val.objgen in candidate_ogs:
+                        still_used.add(val.objgen)
+                    elif isinstance(val, pikepdf.Stream) and "/OC" in val:
+                        DarkModeConverter._collect_ocg_objgens(val["/OC"], still_used)
+
+        dead_ogs = candidate_ogs - still_used
+        if not dead_ogs:
+            return
+
+        def _filter_ocg_array(arr: Any) -> None:
+            if not isinstance(arr, pikepdf.Array):
+                return
+            keep = []
+            for item in arr:
+                if isinstance(item, pikepdf.Array):
+                    _filter_ocg_array(item)
+                    if len(item) > 0:
+                        keep.append(item)
+                elif isinstance(item, pikepdf.Object) and item.objgen in dead_ogs:
+                    continue
+                else:
+                    keep.append(item)
+            if len(keep) != len(arr):
+                arr.clear()
+                arr.extend(keep)
+
+        _filter_ocg_array(ocp.get("/OCGs"))
+        d_dict = ocp.get("/D")
+        if isinstance(d_dict, pikepdf.Dictionary):
+            for k in ("/ON", "/OFF", "/Order"):
+                _filter_ocg_array(d_dict.get(k))
+
+    def _strip_pdf_watermarks(
+        self,
+        pdf: pikepdf.Pdf,
+        plan: _WmPlan,
+        progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
+    ) -> int:
+        """Apply watermark strip plan across pages, kept Forms, /Annots, and /OCProperties."""
+        total_pages = len(pdf.pages)
+        if progress_callback is not None:
+            progress_callback(ProgressUpdate("Removing watermarks", 0, total_pages))
+
+        total_removed = 0
+        form_clone_cache: Dict[Any, pikepdf.Stream] = {}
+
+        for p_idx, page in enumerate(pdf.pages):
+            ck = ("page", p_idx)
+            has_stream_targets = (
+                any(c == ck for c, _ in plan.do_strip_keys)
+                or any(c == ck for c, _ in plan.text_strip_keys)
+                or bool(plan.bdc_spans_by_container.get(ck))
+                or any(c == ck for c, _ in plan.kept_form_calls)
+            )
+            if has_stream_targets:
+                res = _clone_resource_dict(_effective_resources(page))
+                page[Name.Resources] = res
+                try:
+                    insts = pikepdf.parse_content_stream(page)
+                except Exception:
+                    insts = []
+                new_insts, p_rm, p_mod = self._strip_stream_watermarks(
+                    pdf=pdf,
+                    insts=insts,
+                    container_key=ck,
+                    resources=res,
+                    parent_resources=res,
+                    plan=plan,
+                    form_clone_cache=form_clone_cache,
+                    visited_forms=set(),
+                )
+                if p_mod:
+                    page[Name.Contents] = pdf.make_stream(pikepdf.unparse_content_stream(new_insts))
+                    total_removed += p_rm
+
+            rm_ann_indices = plan.annot_remove_by_page.get(p_idx)
+            if rm_ann_indices:
+                annots = page.get("/Annots")
+                if isinstance(annots, pikepdf.Array):
+                    kept = [a for i, a in enumerate(annots) if i not in rm_ann_indices]
+                    if kept:
+                        page[Name.Annots] = pikepdf.Array(kept)
+                    else:
+                        del page["/Annots"]
+                    total_removed += plan.annot_count_by_page.get(p_idx, 0)
+
+            if progress_callback is not None:
+                progress_callback(ProgressUpdate("Removing watermarks", p_idx + 1, total_pages))
+
+        self._prune_watermark_ocgs(pdf, plan.removed_ocg_objgens)
+        return total_removed
 
     @staticmethod
     def _eval_shading_at_t(fn_obj: Any, t: float, cs: ColorSpec) -> Optional[RGB]:
@@ -2700,6 +4709,7 @@ class DarkModeConverter:
                                 bm_name = str(bitem)
                                 break
                     if bm_name is not None:
+                        state.bm_name = bm_name
                         if bm_name in ("/Multiply", "/Darken", "/Screen"):
                             state.bm_alpha_cap = 0.35
                         else:
@@ -2843,6 +4853,8 @@ class DarkModeConverter:
                 out.append(inst)
             elif op == "Tf" and args:
                 fname = args[0]
+                if len(args) >= 2:
+                    state.font_size = float(args[1])
                 is_t3 = False
                 for fdict_src in (resources, parent_resources):
                     if fdict_src and "/Font" in fdict_src and isinstance(fdict_src["/Font"], pikepdf.Dictionary):
@@ -2851,6 +4863,9 @@ class DarkModeConverter:
                             is_t3 = isinstance(fobj, pikepdf.Dictionary) and fobj.get("/Subtype") == Name.Type3
                             break
                 state.font_is_type3 = is_t3
+                out.append(inst)
+            elif op == "Tz" and args:
+                state.tz = float(args[0])
                 out.append(inst)
             elif op == "Tr" and args:
                 state.tr = int(args[0])

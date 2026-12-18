@@ -157,11 +157,20 @@ def _default_output_path(
     return target_dir / f"{stem}{target_ext}"
 
 
+class _StoreWatermarkMode(argparse.Action):
+    """Store --watermarks value while recording explicit CLI presence."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_watermarks_explicit", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="darkpdf",
         description="Convert PDF and DOCX documents (Urdu, Arabic, English, CJK, tables, diagrams, and scans) into eye-friendly dark mode.",
     )
+    parser.set_defaults(_watermarks_explicit=False)
     parser.add_argument("inputs", nargs="*", help="PDF/DOCX file(s) or folder(s) containing PDFs/DOCXs.")
     parser.add_argument(
         "--theme",
@@ -184,8 +193,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--watermarks",
         default="dim",
-        choices=["dim", "keep-original"],
-        help="Watermark handling: dim (remove white halo & soften, default) or keep-original.",
+        choices=["dim", "keep-original", "remove"],
+        action=_StoreWatermarkMode,
+        help="Watermark handling: dim (remove white halo & soften, default), keep-original, or remove (strip watermarks completely).",
+    )
+    parser.add_argument(
+        "--remove-watermarks",
+        action="store_true",
+        help="Completely remove watermarks from PDF and DOCX files (shorthand for --watermarks remove; off by default).",
     )
     parser.add_argument(
         "--dpi",
@@ -255,6 +270,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.lo_timeout <= 0:
         print(f"[error] --lo-timeout must be a positive integer (got {args.lo_timeout}).", file=sys.stderr)
         return EXIT_USAGE
+
+    if args.remove_watermarks and getattr(args, "_watermarks_explicit", False) and args.watermarks in ("dim", "keep-original"):
+        print(
+            f"[error] --remove-watermarks conflicts with --watermarks {args.watermarks}.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    chosen_watermarks = "remove" if args.remove_watermarks else args.watermarks
 
     out_arg: Optional[Path] = None
     if args.out is not None:
@@ -375,23 +398,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         reporter.begin_file(file_idx, inp.name)
 
         if inp_ext == ".docx":
-            docx_conv = DocxDarkModeConverter(theme_name=chosen_theme, watermarks=args.watermarks)
+            docx_conv = DocxDarkModeConverter(theme_name=chosen_theme, watermarks=chosen_watermarks)
             tmp_dark_docx: Optional[Path] = None
             try:
                 if target_ext == ".pdf":
                     tmp_dark_docx = out_path.with_suffix(".dark_export.tmp.docx")
-                    stats = docx_conv.convert(inp, tmp_dark_docx, force=args.force, progress_callback=progress_cb)
+                    stats = docx_conv.convert(inp, tmp_dark_docx, force=False, progress_callback=progress_cb)
                     export_docx_to_pdf(tmp_dark_docx, out_path, timeout=args.lo_timeout, progress_callback=progress_cb)
                 else:
-                    stats = docx_conv.convert(inp, out_path, force=args.force, progress_callback=progress_cb)
+                    stats = docx_conv.convert(inp, out_path, force=False, progress_callback=progress_cb)
 
                 reporter.clear()
                 converted_paths.append(out_path)
                 if not args.quiet:
+                    wm_stat = (
+                        f"watermarks_removed={stats['watermarks_removed']}"
+                        if chosen_watermarks == "remove"
+                        else f"watermarks_dimmed={stats['watermarks_dimmed']}"
+                    )
                     print(
                         f"[ok] {inp.name} -> {out_path.name} "
                         f"(parts={stats['parts_updated']}, images={stats['images_adapted']}, "
-                        f"skipped_dark={stats['skipped_dark']}, watermarks_dimmed={stats['watermarks_dimmed']}, "
+                        f"skipped_dark={stats['skipped_dark']}, {wm_stat}, "
                         f"theme={chosen_theme})",
                         flush=True,
                     )
@@ -415,7 +443,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         converter = DarkModeConverter(
             theme_name=chosen_theme,
             mode=args.mode,
-            watermarks=args.watermarks,
+            watermarks=chosen_watermarks,
             raster_dpi=args.dpi,
             enhance=args.enhance,
         )
@@ -458,11 +486,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if stats.get("links_added", 0):
                     extra_parts.append(f"links={stats['links_added']}")
                 extra_str = (", " + ", ".join(extra_parts)) if extra_parts else ""
+                wm_stat = (
+                    f"watermarks_removed={stats['watermarks_removed']}"
+                    if chosen_watermarks == "remove"
+                    else f"watermarks_dimmed={stats['watermarks_dimmed']}"
+                )
                 print(
                     f"[ok] {inp.name} -> {out_path.name} "
                     f"(pages={stats['pages']}, vector={stats['vector_pages']}, "
                     f"raster={stats['raster_pages']}, skipped_dark={stats['skipped_dark']}, "
-                    f"watermarks_dimmed={stats['watermarks_dimmed']}{extra_str}, theme={chosen_theme})",
+                    f"{wm_stat}{extra_str}, theme={chosen_theme})",
                     flush=True,
                 )
         except pikepdf.PasswordError:

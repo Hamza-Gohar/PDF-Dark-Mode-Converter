@@ -23,7 +23,7 @@ Most PDF dark-mode extensions and simple inverters invert raw RGB values (`1 - x
 | **Painful red edge vibration** (chromostereopsis from `#FF0000` on dark canvas) | Maps saturated reds to soft coral (`#E08C80`) and shifts dark navies to calm cerulean (`#7EAFEC`) while preserving semantic hues |
 | **Blinding table wireframes & lost row shading** | Separates orthogonal table gridlines (`#3F4654`) from text ink and keeps zebra-striped rows (`#16181D` / `#1B1E25`) and header cells (`#252E40`) distinct |
 | **Inverted dark banners, photos, and gradients** | Tracks painted Z-order surfaces so dark banners (`#1B2A4A`) stay dark with light text, 2-stop gradients adapt in vector mode, and photos keep natural colors |
-| **Pale halo rings from watermarks** | Converts white-backed translucent watermarks into halo-free low-opacity (`<= 0.08`) ink masks |
+| **Pale halo rings or intrusive watermarks** | Converts white-backed translucent watermarks into halo-free low-opacity (`<= 0.08`) ink masks by default, or removes PDF & DOCX watermarks completely with `--remove-watermarks` / `--watermarks remove` |
 | **Scanned books & OCR PDFs** | Detects scanned pages/diagrams automatically, smooths uneven lighting, tone-maps via a chunked 33³ OKLab 3D LUT, and preserves invisible `3 Tr` OCR layers |
 
 ---
@@ -147,8 +147,9 @@ Options:
   --mode {auto,vector,raster}
                         PDF conversion engine (default: auto)
   --to {auto,docx,pdf}  Target format for .docx inputs (pdf requires LibreOffice; default: auto)
-  --watermarks {dim,keep-original}
-                        dim removes white watermark halos & lowers opacity (default: dim)
+  --watermarks {dim,keep-original,remove}
+                        dim removes white watermark halos & lowers opacity (default: dim); remove strips watermarks completely
+  --remove-watermarks   Completely remove watermarks from PDF and DOCX files (shorthand for --watermarks remove; off by default)
   --dpi N               DPI when raster fallback or --mode raster runs (default: 220)
   --enhance {auto,always,off}
                         Adaptive heading hierarchy, safe boldness, bookmarks & links for flat PDFs (default: auto)
@@ -168,12 +169,12 @@ Options:
 
 ## How the Architecture Works
 
-1. **Per-Page Inspector (`darkpdf_core/converter.py`)**: Checks for already-dark backgrounds, collects cross-page watermark statistics, inspects `Type 3` glyph usage, and detects unsupported shadings/tiling patterns inside pages and nested `Form` XObjects.
+1. **Per-Page Inspector & Opt-In PDF Watermark Remover (`darkpdf_core/converter.py`)**: Checks for already-dark backgrounds, collects cross-page watermark statistics, inspects `Type 3` glyph usage, and detects unsupported shadings/tiling patterns inside pages and nested `Form` XObjects. When `--remove-watermarks` (`--watermarks remove`) is enabled, runs a four-layer removal pre-pass across `/Artifact /Watermark` / `/OCG` / annotations, alpha/`/SMask`/`/ImageMask`/`Multiply` images, diagonal or transparency-group `Form` XObjects, and `BT..ET` text clusters while preserving underlying body text, chart labels, and un-flagged corner logos.
 2. **Adaptive Enhancement & Interactivity (`darkpdf_core/enhancer.py`)**: When `--enhance auto` detects a flat monochrome PDF without existing color hierarchy or bookmarks, classifies document headings across single/multi-column layouts and RTL/LTR scripts, adds theme-harmonious heading colors, collision-checked accent rules, safe `2 Tr` faux-bold (skipping delicate calligraphic/complex scripts), hierarchical `/Outlines` bookmarks, and non-overlapping `/Link` annotations (web URLs, offset-calibrated TOC rows, and unique cross-references) without overwriting existing colors, banners, bookmarks, or links.
 3. **Deferred Paint-Time Stream Rewriter**: Tracks `q/Q` graphics state, affine CTM transforms, clip intersections (`W`/`W*`/`n`), color spaces (`DeviceGray`, `DeviceRGB`, `DeviceCMYK`, `ICCBased`, `Indexed`, `Separation`, `CalGray`/`CalRGB`), and a Z-ordered painted surface stack—resolving each element's role (`text`, `surface`, `border`) at paint time.
 4. **Vector Gradients, Inline Images, & Annotations**: Rewrites 2-stop `ShadingType` 2/3 gradients and `PatternType 2` CSS linear gradients in vector mode, promotes glare-heavy inline charts (`BI..ID..EI`), adapts `/Highlight`/`/Ink`/`/AP` annotations while preserving `/Link` hyperlinks, and falls back to in-process `pypdfium2` rendering only for unsupported mesh shadings or tiling patterns.
 5. **Perceptual OKLab Image & Scan Engine (`darkpdf_core/colors.py`, `darkpdf_core/images.py`)**: Distinguishes light-background scans/diagrams from natural photos, cleans black scanner-lid outer borders, lifts washed-out scan ink, flattens uneven scan illumination, and applies a chunked 33³ OKLab 3D LUT with WCAG contrast verification.
-6. **OOXML `.docx` Engine (`darkpdf_core/docx_converter.py`)**: Parses Word XML parts (`document.xml`, `styles.xml`, `settings.xml`, `theme1.xml`, headers/footers, footnotes/endnotes, comments, charts) under Strict and Transitional OOXML schemas, maintains ECMA-376 child-element order so RTL Nastaliq shaping stays intact, resolves `themeColor`/`tblStylePr`/`basedOn` surfaces and highlights (`>= 7.0:1` contrast), dims VML/DrawingML watermarks, and clones adapted `word/media/*` assets per lighting context.
+6. **OOXML `.docx` Engine (`darkpdf_core/docx_converter.py`)**: Parses Word XML parts (`document.xml`, `styles.xml`, `settings.xml`, `theme1.xml`, headers/footers, footnotes/endnotes, comments, charts) under Strict and Transitional OOXML schemas, maintains ECMA-376 child-element order so RTL Nastaliq shaping stays intact, resolves `themeColor`/`tblStylePr`/`basedOn` surfaces and highlights (`>= 7.0:1` contrast), dims VML/DrawingML watermarks by default (or removes `<w:sdt>`, `<mc:AlternateContent>`, VML, DrawingML/`<asvg:svgBlip>`, and image `<w:background>` watermarks plus orphaned `.rels` and `word/media/*` parts when `--remove-watermarks` is set), and clones adapted `word/media/*` assets per lighting context.
 
 ---
 

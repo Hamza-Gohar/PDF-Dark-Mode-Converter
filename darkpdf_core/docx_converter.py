@@ -16,6 +16,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote
 
 from lxml import etree
 from PIL import Image, ImageColor
@@ -817,9 +818,496 @@ class StyleInfo:
 class DocxDarkModeConverter:
     """Converts OOXML .docx files into editable dark-mode .docx documents."""
 
+    _WM_NAME_RE = re.compile(r"(PowerPlusWaterMarkObject|WordPictureWatermark|\bwatermarks?\b)", re.IGNORECASE)
+
     def __init__(self, theme_name: str = "warm-charcoal", watermarks: str = "dim") -> None:
+        if watermarks not in ("dim", "keep-original", "remove"):
+            raise ValueError(f"Unknown watermarks mode '{watermarks}'. Choose from: dim, keep-original, remove")
         self.theme: Theme = get_theme(theme_name)
         self.watermarks = watermarks
+
+    @classmethod
+    def _has_wm_token(cls, val: Optional[str]) -> bool:
+        return bool(val and cls._WM_NAME_RE.search(val))
+
+    @staticmethod
+    def _parse_vml_opacity(raw: Optional[str]) -> Optional[float]:
+        if not raw:
+            return None
+        s = raw.strip().lower()
+        try:
+            if s.endswith("f"):
+                return max(0.0, min(1.0, float(s[:-1]) / 65536.0))
+            if s.endswith("%"):
+                return max(0.0, min(1.0, float(s[:-1]) / 100.0))
+            return max(0.0, min(1.0, float(s)))
+        except ValueError:
+            return None
+
+    @classmethod
+    def _is_sdt_watermark(cls, sdt_el: etree._Element) -> bool:
+        sdt_pr = _child(sdt_el, "sdtPr")
+        if sdt_pr is None:
+            return False
+        dp_obj = _child(sdt_pr, "docPartObj")
+        if dp_obj is None:
+            return False
+        gal = _child(dp_obj, "docPartGallery")
+        if gal is None:
+            return False
+        val = next((v for k, v in gal.attrib.items() if _lname(k) == "val"), "")
+        return "watermark" in val.lower()
+
+    @classmethod
+    def _is_vml_watermark(cls, vml_el: etree._Element, is_hf: bool) -> bool:
+        for check_el in (vml_el, *vml_el.iter()):
+            for attr in ("id", "alt", "title", f"{{{O_NS}}}title"):
+                if cls._has_wm_token(check_el.get(attr)):
+                    return True
+        if not is_hf:
+            return False
+
+        style_str = vml_el.get("style", "") or ""
+        is_abs = bool(re.search(r"position\s*:\s*absolute", style_str, re.I))
+        fill_el = _child(vml_el, "fill")
+        fill_opacity = cls._parse_vml_opacity(fill_el.get("opacity")) if fill_el is not None else None
+
+        for desc in vml_el.iter():
+            ln = _lname(desc.tag)
+            if ln == "textpath":
+                return True
+            if ln == "imagedata":
+                if is_abs and ("gain" in desc.attrib or "blacklevel" in desc.attrib):
+                    return True
+                if fill_opacity is not None and fill_opacity <= 0.65:
+                    return True
+                if is_abs and re.search(r"z-index\s*:\s*-", style_str, re.I):
+                    return True
+            if ln == "textbox":
+                rot_m = re.search(r"rotation\s*:\s*([+-]?\d+(?:\.\d+)?)", style_str, re.I)
+                if rot_m:
+                    try:
+                        ang = abs(float(rot_m.group(1))) % 90.0
+                        if 5.0 <= ang <= 85.0:
+                            return True
+                    except ValueError:
+                        pass
+                if fill_opacity is not None and fill_opacity <= 0.65:
+                    return True
+        return False
+
+    @classmethod
+    def _is_dml_anchor_watermark(cls, anchor_el: etree._Element, is_hf: bool, *, is_inline: bool = False) -> bool:
+        has_blip = False
+        has_text = False
+        has_lum = False
+        has_low_alpha = False
+        has_diag_rot = False
+        has_explicit_nofill_empty_frame = False
+
+        for desc in anchor_el.iter():
+            ln = _lname(desc.tag)
+            if ln in ("docPr", "cNvPr"):
+                for attr in ("name", "descr", "title"):
+                    if cls._has_wm_token(desc.get(attr)):
+                        return True
+            elif ln == "blip":
+                has_blip = True
+                if _child(desc, "lum") is not None:
+                    has_lum = True
+                for sub in desc:
+                    if _lname(sub.tag) == "alphaModFix":
+                        amt_s = sub.get("amt")
+                        if amt_s is not None:
+                            try:
+                                if int(amt_s) <= 65000:
+                                    has_low_alpha = True
+                            except ValueError:
+                                pass
+            elif ln in ("alpha", "alphaMod"):
+                val_s = desc.get("val")
+                if val_s is not None:
+                    try:
+                        if int(val_s) <= 65000:
+                            has_low_alpha = True
+                    except ValueError:
+                        pass
+            elif ln == "xfrm":
+                rot_s = desc.get("rot")
+                if rot_s is not None:
+                    try:
+                        if abs(int(rot_s)) % 5_400_000 != 0:
+                            has_diag_rot = True
+                    except ValueError:
+                        pass
+            elif ln == "t" and (desc.text or "").strip():
+                has_text = True
+
+        if not is_hf or is_inline:
+            return False
+
+        # Protect empty border frames (e.g. full-page decorative border shapes with noFill, no text, no image)
+        if not has_blip and not has_text:
+            for desc in anchor_el.iter():
+                if _lname(desc.tag) in ("wsp", "sp"):
+                    sp_pr = _child(desc, "spPr")
+                    if sp_pr is not None and _child(sp_pr, "noFill") is not None:
+                        has_explicit_nofill_empty_frame = True
+                        break
+        if has_explicit_nofill_empty_frame:
+            return False
+
+        behind = (anchor_el.get("behindDoc") or "0").lower() in ("1", "true")
+        extent = _child(anchor_el, "extent")
+        cx: Optional[int] = None
+        cy: Optional[int] = None
+        if extent is not None:
+            try:
+                cx = int(extent.get("cx", "0"))
+                cy = int(extent.get("cy", "0"))
+            except ValueError:
+                cx = cy = None
+
+        pos_h = _child(anchor_el, "positionH")
+        pos_v = _child(anchor_el, "positionV")
+        align_h = (_child(pos_h, "align").text or "").strip().lower() if (pos_h is not None and _child(pos_h, "align") is not None) else ""
+        align_v = (_child(pos_v, "align").text or "").strip().lower() if (pos_v is not None and _child(pos_v, "align") is not None) else ""
+        rel_v = (pos_v.get("relativeFrom") or "").lower() if pos_v is not None else ""
+        off_v: Optional[int] = None
+        if pos_v is not None and _child(pos_v, "posOffset") is not None:
+            try:
+                off_v = int((_child(pos_v, "posOffset").text or "0").strip())
+            except ValueError:
+                off_v = None
+
+        if behind:
+            is_edge_banner = (
+                cy is not None
+                and cy < 1_400_000
+                and (
+                    align_v in ("top", "bottom")
+                    or (off_v is not None and off_v < 1_100_000 and rel_v in ("page", "topmargin", "header"))
+                )
+                and not (has_lum or has_low_alpha or has_diag_rot)
+            )
+            if is_edge_banner:
+                return False
+
+            is_corner_logo = (
+                cx is not None
+                and cy is not None
+                and max(cx, cy) < 1_800_000
+                and align_h in ("left", "right")
+                and align_v in ("top", "bottom")
+                and not (has_lum or has_low_alpha or has_diag_rot)
+            )
+            if is_corner_logo:
+                return False
+            return True
+
+        # Non-behindDoc header/footer watermark (e.g. Google Docs / LibreOffice centered rotated/washout overlay)
+        large_or_unsized = (cx is None or cy is None) or (cx >= 1_800_000 and cy >= 1_200_000)
+        centered = (align_h == "center") or (align_v == "center")
+        return bool(large_or_unsized and centered and (has_lum or has_low_alpha or has_diag_rot))
+
+    @classmethod
+    def _is_background_image_watermark(cls, bg_el: etree._Element) -> bool:
+        for desc in bg_el.iter():
+            ln = _lname(desc.tag)
+            if ln == "imagedata":
+                return True
+            if ln in ("background", "fill"):
+                for attr in ("id", "title", f"{{{O_NS}}}title"):
+                    if cls._has_wm_token(desc.get(attr)):
+                        return True
+                for k in (
+                    f"{{{R_TRANS}}}id",
+                    f"{{{R_STRICT}}}id",
+                    f"{{{R_TRANS}}}embed",
+                    f"{{{R_STRICT}}}embed",
+                    f"{{{O_NS}}}relid",
+                    "src",
+                    "relid",
+                ):
+                    if desc.get(k):
+                        return True
+        return False
+
+    @staticmethod
+    def _collect_rids_in_subtree(root_or_el: etree._Element) -> set[str]:
+        rids: set[str] = set()
+        rid_attrs = (
+            f"{{{R_TRANS}}}embed",
+            f"{{{R_STRICT}}}embed",
+            f"{{{R_TRANS}}}id",
+            f"{{{R_STRICT}}}id",
+            f"{{{R_TRANS}}}link",
+            f"{{{R_STRICT}}}link",
+            f"{{{O_NS}}}relid",
+        )
+        for desc in root_or_el.iter():
+            for attr in rid_attrs:
+                val = desc.get(attr)
+                if val:
+                    rids.add(val)
+            ln = _lname(desc.tag)
+            if ln in ("imagedata", "fill", "blip", "svgBlip"):
+                for bare in ("relid", "id"):
+                    val = desc.get(bare)
+                    if val and val.startswith("rId"):
+                        rids.add(val)
+        return rids
+
+    @staticmethod
+    def _resolve_rels_target(rels_path: str, raw_target: str) -> str:
+        tgt = unquote(raw_target).replace("\\", "/")
+        if tgt.startswith("/"):
+            return tgt.lstrip("/")
+        if rels_path == "_rels/.rels":
+            base_dir = ""
+        else:
+            base_dir = posixpath.dirname(posixpath.dirname(rels_path))
+        return posixpath.normpath(posixpath.join(base_dir, tgt)) if base_dir else posixpath.normpath(tgt)
+
+    @classmethod
+    def _cleanup_empty_run_and_paragraph(
+        cls,
+        run_el: Optional[etree._Element],
+        para_el: Optional[etree._Element],
+        w_ns: str,
+    ) -> None:
+        if run_el is not None and _lname(run_el.tag) == "r":
+            r_par = run_el.getparent()
+            if r_par is not None and all(_lname(ch.tag) == "rPr" for ch in run_el):
+                r_par.remove(run_el)
+
+        if para_el is not None and _lname(para_el.tag) == "p":
+            p_par = para_el.getparent()
+            if p_par is None:
+                return
+            has_only_ppr = all(_lname(ch.tag) == "pPr" for ch in para_el)
+            if not has_only_ppr:
+                return
+            ppr = _child(para_el, "pPr")
+            if ppr is not None and _child(ppr, "sectPr") is not None:
+                return
+            par_ln = _lname(p_par.tag)
+            if par_ln in ("hdr", "ftr", "tc", "txbxContent", "sdtContent", "body"):
+                other_blocks = [
+                    ch for ch in p_par if ch is not para_el and _lname(ch.tag) in ("p", "tbl", "sdt")
+                ]
+                if other_blocks:
+                    p_par.remove(para_el)
+
+    @staticmethod
+    def _ensure_block_container_non_empty(container: etree._Element, w_ns: str) -> None:
+        if _lname(container.tag) not in ("hdr", "ftr", "tc", "txbxContent", "body"):
+            return
+        if any(_lname(ch.tag) in ("p", "tbl", "sdt") for ch in container):
+            return
+        new_p = etree.Element(f"{{{w_ns}}}p")
+        if _lname(container.tag) == "body":
+            sect = _child(container, "sectPr")
+            if sect is not None:
+                container.insert(list(container).index(sect), new_p)
+                return
+        container.append(new_p)
+
+    @classmethod
+    def _strip_docx_watermarks(
+        cls,
+        entries: Dict[str, bytes],
+        doc_root: etree._Element,
+        w_ns: str,
+    ) -> Tuple[int, int]:
+        """Remove OOXML watermarks across WML parts, purge dead .rels and orphaned media; returns (removed_count, parts_updated)."""
+        total_removed = 0
+        parts_updated = 0
+        removed_media_candidates: set[str] = set()
+
+        target_parts: List[Tuple[str, etree._Element]] = [("word/document.xml", doc_root)]
+        for part_name in sorted(entries.keys()):
+            if not part_name.startswith("word/") or not part_name.endswith(".xml"):
+                continue
+            if any(
+                part_name.startswith(p)
+                for p in ("word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments")
+            ):
+                target_parts.append((part_name, etree.fromstring(entries[part_name], XML_PARSER)))
+
+        def _is_drawing_wm(drawing_el: etree._Element, is_hf: bool) -> bool:
+            for ch in drawing_el:
+                ln = _lname(ch.tag)
+                if ln == "anchor" and cls._is_dml_anchor_watermark(ch, is_hf, is_inline=False):
+                    return True
+                if ln == "inline" and cls._is_dml_anchor_watermark(ch, is_hf, is_inline=True):
+                    return True
+            return False
+
+        def _pict_has_wm(pict_el: etree._Element, is_hf: bool) -> bool:
+            for ch in pict_el:
+                if _lname(ch.tag) in ("shape", "rect", "roundrect", "oval", "group") and cls._is_vml_watermark(ch, is_hf):
+                    return True
+            return False
+
+        def _container_has_wm(node: etree._Element, is_hf: bool) -> bool:
+            for desc in node.iter():
+                ln = _lname(desc.tag)
+                if ln == "sdt" and cls._is_sdt_watermark(desc):
+                    return True
+                if ln == "drawing" and _is_drawing_wm(desc, is_hf):
+                    return True
+                if ln == "pict" and _pict_has_wm(desc, is_hf):
+                    return True
+            return False
+
+        for part_name, root in target_parts:
+            is_hf = part_name.startswith(("word/header", "word/footer"))
+            part_removed = 0
+            removed_rids: set[str] = set()
+
+            if part_name == "word/document.xml":
+                bg_el = _child(root, "background")
+                if bg_el is not None and cls._is_background_image_watermark(bg_el):
+                    removed_rids.update(cls._collect_rids_in_subtree(bg_el))
+                    for ch in list(bg_el):
+                        bg_el.remove(ch)
+                    part_removed += 1
+
+            def _nearest_anc(el: etree._Element, local: str) -> Optional[etree._Element]:
+                cur = el.getparent()
+                while cur is not None:
+                    if _lname(cur.tag) == local:
+                        return cur
+                    cur = cur.getparent()
+                return None
+
+            def _walk_strip(el: etree._Element) -> None:
+                nonlocal part_removed
+                for ch in list(el):
+                    ln = _lname(ch.tag)
+                    if ln == "sdt" and cls._is_sdt_watermark(ch):
+                        removed_rids.update(cls._collect_rids_in_subtree(ch))
+                        par = ch.getparent()
+                        para_anc = _nearest_anc(ch, "p")
+                        if par is not None:
+                            par.remove(ch)
+                            part_removed += 1
+                            if para_anc is not None:
+                                cls._cleanup_empty_run_and_paragraph(None, para_anc, w_ns)
+                            elif par is not None:
+                                cls._ensure_block_container_non_empty(par, w_ns)
+                        continue
+                    if ln == "AlternateContent":
+                        if any(
+                            _lname(br.tag) in ("Choice", "Fallback") and _container_has_wm(br, is_hf)
+                            for br in ch
+                        ):
+                            removed_rids.update(cls._collect_rids_in_subtree(ch))
+                            run_anc = _nearest_anc(ch, "r")
+                            para_anc = _nearest_anc(ch, "p")
+                            ch.getparent().remove(ch)
+                            part_removed += 1
+                            cls._cleanup_empty_run_and_paragraph(run_anc, para_anc, w_ns)
+                            continue
+                    if ln == "drawing" and _is_drawing_wm(ch, is_hf):
+                        removed_rids.update(cls._collect_rids_in_subtree(ch))
+                        run_anc = _nearest_anc(ch, "r")
+                        para_anc = _nearest_anc(ch, "p")
+                        ch.getparent().remove(ch)
+                        part_removed += 1
+                        cls._cleanup_empty_run_and_paragraph(run_anc, para_anc, w_ns)
+                        continue
+                    if ln == "pict":
+                        pict_removed = 0
+                        for pch in list(ch):
+                            pln = _lname(pch.tag)
+                            if pln in ("shape", "rect", "roundrect", "oval", "group") and cls._is_vml_watermark(pch, is_hf):
+                                removed_rids.update(cls._collect_rids_in_subtree(pch))
+                                ch.remove(pch)
+                                pict_removed += 1
+                        if pict_removed > 0:
+                            part_removed += pict_removed
+                            # Prune unused shapetypes inside pict (and root) if no remaining VML shapes reference them
+                            used_types = {
+                                (el2.get("type") or "").lstrip("#")
+                                for el2 in root.iter()
+                                if _lname(el2.tag) in ("shape", "rect", "roundrect", "oval", "group") and el2.get("type")
+                            }
+                            for pch in list(ch):
+                                if _lname(pch.tag) == "shapetype":
+                                    stid = pch.get("id") or ""
+                                    if not stid or stid not in used_types:
+                                        ch.remove(pch)
+                            has_drawable = any(
+                                _lname(pch.tag) in ("shape", "rect", "roundrect", "oval", "line", "polyline", "group", "arc", "curve")
+                                for pch in ch
+                            )
+                            if not has_drawable:
+                                run_anc = _nearest_anc(ch, "r")
+                                para_anc = _nearest_anc(ch, "p")
+                                ch.getparent().remove(ch)
+                                cls._cleanup_empty_run_and_paragraph(run_anc, para_anc, w_ns)
+                            continue
+                    _walk_strip(ch)
+
+            _walk_strip(root)
+
+            if part_removed > 0:
+                total_removed += part_removed
+                parts_updated += 1
+                entries[part_name] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+                still_used_rids = cls._collect_rids_in_subtree(root)
+                dead_rids = removed_rids - still_used_rids
+                rels_path = str(Path(part_name).parent / "_rels" / f"{Path(part_name).name}.rels").replace("\\", "/")
+                if dead_rids and rels_path in entries:
+                    rels_root = etree.fromstring(entries[rels_path], XML_PARSER)
+                    rels_changed = False
+                    for rel in list(rels_root):
+                        rid = rel.get("Id", "")
+                        if rid in dead_rids and (rel.get("TargetMode") or "").lower() != "external":
+                            raw_tgt = rel.get("Target", "")
+                            if raw_tgt:
+                                removed_media_candidates.add(cls._resolve_rels_target(rels_path, raw_tgt))
+                            rels_root.remove(rel)
+                            rels_changed = True
+                    if rels_changed:
+                        entries[rels_path] = etree.tostring(rels_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+        # Delete watermark media files that have zero remaining references across all package .rels
+        if removed_media_candidates:
+            all_remaining_targets: set[str] = set()
+            for entry_name, raw_bytes in entries.items():
+                if not entry_name.endswith(".rels"):
+                    continue
+                try:
+                    rr = etree.fromstring(raw_bytes, XML_PARSER)
+                except Exception:
+                    continue
+                for rel in rr:
+                    if (rel.get("TargetMode") or "").lower() == "external":
+                        continue
+                    raw_tgt = rel.get("Target", "")
+                    if raw_tgt:
+                        all_remaining_targets.add(cls._resolve_rels_target(entry_name, raw_tgt))
+
+            deleted_paths: set[str] = set()
+            for cand in removed_media_candidates:
+                if cand not in all_remaining_targets and cand in entries:
+                    del entries[cand]
+                    deleted_paths.add(f"/{cand}")
+
+            if deleted_paths and "[Content_Types].xml" in entries:
+                ct_root = etree.fromstring(entries["[Content_Types].xml"], XML_PARSER)
+                ct_changed = False
+                for el in list(ct_root):
+                    if _lname(el.tag) == "Override" and (el.get("PartName") or "") in deleted_paths:
+                        ct_root.remove(el)
+                        ct_changed = True
+                if ct_changed:
+                    entries["[Content_Types].xml"] = etree.tostring(ct_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+        return total_removed, parts_updated
 
     def convert(
         self,
@@ -837,6 +1325,7 @@ class DocxDarkModeConverter:
             "raster_pages": 0,
             "skipped_dark": 0,
             "watermarks_dimmed": 0,
+            "watermarks_removed": 0,
             "parts_updated": 0,
             "images_adapted": 0,
         }
@@ -866,9 +1355,26 @@ class DocxDarkModeConverter:
             )
 
             palette = self._load_theme_palette(entries, settings_root)
+            already_dark = self._is_already_dark(doc_root, settings_root, palette, w_ns)
+
+            if self.watermarks == "remove":
+                rm_count, rm_parts = self._strip_docx_watermarks(entries, doc_root, w_ns)
+                stats["watermarks_removed"] = rm_count
+            else:
+                rm_count, rm_parts = 0, 0
 
             # Already-dark guard
-            if not force and self._is_already_dark(doc_root, settings_root, palette, w_ns):
+            if not force and already_dark:
+                if self.watermarks == "remove" and rm_count > 0:
+                    stats["parts_updated"] = rm_parts
+                    if progress_callback is not None:
+                        progress_callback(ProgressUpdate("Writing DOCX", 0, None))
+                    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                        for fname, raw_bytes in entries.items():
+                            zout.writestr(fname, raw_bytes)
+                    tmp_path.replace(output_path)
+                    stats["skipped_dark"] = 1
+                    return stats
                 shutil.copyfile(input_path, tmp_path)
                 tmp_path.replace(output_path)
                 stats["skipped_dark"] = 1
@@ -1741,10 +2247,7 @@ class DocxDarkModeConverter:
         is_wm_part: bool,
     ) -> None:
         shape_surf = enc_surf
-        el_id = el.get("id", "") or ""
-        is_vml_wm = is_wm_part and (
-            "PowerPlusWaterMarkObject" in el_id or "WordPictureWatermark" in el_id
-        )
+        is_vml_wm = self._is_vml_watermark(el, is_wm_part)
 
         if is_vml_wm and self.watermarks == "dim":
             # Text watermark (<v:textpath>) or picture watermark (<v:imagedata>)
@@ -2327,15 +2830,12 @@ class DocxDarkModeConverter:
             rels_root = etree.fromstring(entries[rel_path], XML_PARSER)
             rid_to_target: Dict[str, str] = {}
             for rel in rels_root:
+                if (rel.get("TargetMode") or "").lower() == "external":
+                    continue
                 rid = rel.get("Id", "")
                 tgt = rel.get("Target", "").replace("\\", "/")
                 if "media/" in tgt:
-                    if tgt.startswith("/"):
-                        norm_tgt = tgt.lstrip("/")
-                    else:
-                        part_dir = posixpath.dirname(part_name)
-                        norm_tgt = posixpath.normpath(posixpath.join(part_dir, tgt))
-                    rid_to_target[rid] = norm_tgt
+                    rid_to_target[rid] = self._resolve_rels_target(rel_path, tgt)
 
             if not rid_to_target:
                 continue
@@ -2347,7 +2847,12 @@ class DocxDarkModeConverter:
             for el in root.iter():
                 ln = _lname(el.tag)
                 if ln in ("blip", "imagedata", "svgBlip"):
-                    rid = el.get(f"{{{r_ns}}}embed") or el.get(f"{{{r_ns}}}id") or el.get("id")
+                    rid = (
+                        el.get(f"{{{r_ns}}}embed")
+                        or el.get(f"{{{r_ns}}}id")
+                        or el.get(f"{{{O_NS}}}relid")
+                        or el.get("id")
+                    )
                     if not rid or rid not in rid_to_target:
                         continue
                     mpath = rid_to_target[rid]
@@ -2358,12 +2863,9 @@ class DocxDarkModeConverter:
                     anc = el.getparent()
                     while anc is not None:
                         aln = _lname(anc.tag)
-                        if aln == "anchor" and is_hf and anc.get("behindDoc") == "1":
+                        if aln in ("anchor", "inline") and self._is_dml_anchor_watermark(anc, is_hf, is_inline=(aln == "inline")):
                             is_wm = True
-                        if aln == "shape" and is_hf and (
-                            "WordPictureWatermark" in (anc.get("id") or "")
-                            or "PowerPlusWaterMarkObject" in (anc.get("id") or "")
-                        ):
+                        if aln in ("shape", "rect", "roundrect", "oval", "group") and self._is_vml_watermark(anc, is_hf):
                             is_wm = True
                         if aln in ("wsp", "sp", "shape", "rect", "roundrect"):
                             # Check enclosing shape fill
