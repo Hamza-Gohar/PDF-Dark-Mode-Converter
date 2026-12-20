@@ -1070,3 +1070,295 @@ def test_cli_recursive_batch_pdf_docx_and_docx_body_sdt_edge_cases(tmp_path: Pat
     # Zero leftover temp files anywhere in workspace/tmp tree
     assert not list(tmp_path.rglob("*.wmstrip.tmp.pdf"))
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+def _synthetic_curved_glyph(cx: float, cy: float, r: float, n_curves: int, paint_op: bytes = b"f*") -> bytes:
+    """Build a closed curved PDF path with exactly n_curves cubic segments centered at (cx, cy)."""
+    import math as _m
+
+    parts = [f"{cx + r:.2f} {cy:.2f} m".encode("ascii")]
+    step = (2.0 * _m.pi) / max(3, n_curves)
+    for k in range(max(3, n_curves)):
+        a0 = k * step
+        a1 = (k + 1) * step
+        am1 = a0 + step * 0.33
+        am2 = a0 + step * 0.67
+        rr = r * (1.0 + 0.15 * ((k % 2) * 2 - 1))
+        parts.append(
+            (
+                f"{cx + rr * _m.cos(am1):.2f} {cy + rr * _m.sin(am1):.2f} "
+                f"{cx + rr * _m.cos(am2):.2f} {cy + rr * _m.sin(am2):.2f} "
+                f"{cx + r * _m.cos(a1):.2f} {cy + r * _m.sin(a1):.2f} c"
+            ).encode("ascii")
+        )
+    parts.append(b"h")
+    parts.append(paint_op)
+    return b" ".join(parts) + b"\n"
+
+
+def test_pdf_layer5_flattened_print_driver_paths_and_forms(tmp_path: Path) -> None:
+    """Verify Layer 5 removes Foxit/MS-Print flattened glyphs, compound words, 90deg, B*, Form paths, and already-dark reruns."""
+    # A) Foxit-style /Artifact /Footer BDC wrapper + real footer + body text + already-dark rerun
+    foxit_in = tmp_path / "foxit_l5.pdf"
+    foxit_out = tmp_path / "foxit_l5_clean.pdf"
+    foxit_dim = tmp_path / "foxit_l5_dim.pdf"
+    foxit_dark_clean = tmp_path / "foxit_l5_dark_clean.pdf"
+    glyph_counts = [8, 12, 6, 15, 9, 11]
+    foxit_wm_ops = b"".join(
+        _synthetic_curved_glyph(120 + i * 62, 240 + i * 62, 22, nc) for i, nc in enumerate(glyph_counts)
+    )
+    with pikepdf.Pdf.new() as pdf:
+        pg = pdf.add_blank_page(page_size=(600, 800))
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(pdf)),
+            ExtGState=pikepdf.Dictionary(
+                GS50=pikepdf.Dictionary(ca=0.50196, CA=1.0),
+                GS100=pikepdf.Dictionary(ca=1.0, CA=1.0),
+            ),
+        )
+        pg.Contents = pdf.make_stream(
+            b"/Artifact << /Type /Pagination /Subtype /Footer >> BDC /GS50 gs 0.278 0.831 0.349 rg\n"
+            + foxit_wm_ops
+            + b"EMC\n"
+            + b"/Artifact << /Type /Pagination /Subtype /Footer >> BDC /GS100 gs 0 0 0 rg BT /F1 11 Tf 60 30 Td (Keep Real Footer) Tj ET EMC\n"
+            + b"/GS100 gs 0 0 0 rg BT /F1 14 Tf 140 400 Td (Body Over Path) Tj ET\n"
+        )
+        pdf.save(foxit_in)
+
+    st_f = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(foxit_in, foxit_out)
+    assert st_f["watermarks_removed"] == 1
+    assert "Keep Real Footer" in _extract_pdf_text(foxit_out, 0)
+    assert "Body Over Path" in _extract_pdf_text(foxit_out, 0)
+    ren_f = _render_rgb01(foxit_out, 0, scale=1.0)
+    assert int(np.sum((ren_f[..., 1] - np.maximum(ren_f[..., 0], ren_f[..., 2])) > 0.03)) == 0
+
+    # Already-dark rerun on Foxit PDF
+    DarkModeConverter("warm-charcoal", watermarks="dim", enhance="off").convert(foxit_in, foxit_dim)
+    st_fd = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(foxit_dim, foxit_dark_clean)
+    assert st_fd["skipped_dark"] == 1
+    assert st_fd["watermarks_removed"] == 1
+    ren_fd = _render_rgb01(foxit_dark_clean, 0, scale=1.0)
+    assert int(np.sum((ren_fd[..., 1] - np.maximum(ren_fd[..., 0], ren_fd[..., 2])) > 0.03)) == 0
+
+    # B) Microsoft-Print-to-PDF style (2 pages, separate q cm gs rg ... f* Q blocks + rotated thin re stem)
+    ms_in = tmp_path / "msprint_l5.pdf"
+    ms_out = tmp_path / "msprint_l5_clean.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        res = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(pdf)),
+            ExtGState=pikepdf.Dictionary(GS50=pikepdf.Dictionary(ca=0.5)),
+        )
+        blocks = [
+            f"q 1 0 0 1 {120 + i * 62} {230 + i * 62} cm /GS50 gs 0.278 0.831 0.349 rg ".encode("ascii")
+            + _synthetic_curved_glyph(0, 0, 22, nc).strip()
+            + b" Q\n"
+            for i, nc in enumerate(glyph_counts)
+        ]
+        rot_re_stem = b"q 0.707 0.707 -0.707 0.707 240 350 cm /GS50 gs 0.278 0.831 0.349 rg 0 0 5 42 re f* Q\n"
+        for pno in range(2):
+            pg = pdf.add_blank_page(page_size=(600, 800))
+            pg.Resources = res
+            pg.Contents = pdf.make_stream(
+                b"".join(blocks)
+                + rot_re_stem
+                + f"0 0 0 rg BT /F1 12 Tf 100 400 Td (MS Print Page {pno + 1}) Tj ET\n".encode("ascii")
+            )
+        pdf.save(ms_in)
+
+    st_ms = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(ms_in, ms_out)
+    assert st_ms["watermarks_removed"] == 2
+    ren_ms = _render_rgb01(ms_out, 0, scale=1.0)
+    assert int(np.sum((ren_ms[..., 1] - np.maximum(ren_ms[..., 0], ren_ms[..., 2])) > 0.03)) == 0
+    assert "MS Print Page 1" in _extract_pdf_text(ms_out, 0)
+
+    # C) Single-page compound word (one f*), vertical 90deg word, B* word, and wrapper Form invoked twice
+    var_in = tmp_path / "variants_l5.pdf"
+    var_out = tmp_path / "variants_l5_clean.pdf"
+    compound_subpaths = b" ".join(
+        _synthetic_curved_glyph(140 + i * 60, 200 + i * 60, 20, nc, paint_op=b"").strip()
+        for i, nc in enumerate([6, 9, 12, 7, 10])
+    ) + b" f*\n"
+    vert_ops = b"".join(
+        _synthetic_curved_glyph(300, 220 + i * 68, 18, nc) for i, nc in enumerate([7, 11, 8, 14, 9])
+    )
+    bstar_ops = b"".join(
+        _synthetic_curved_glyph(150 + i * 60, 620 - i * 55, 18, nc, paint_op=b"B*") for i, nc in enumerate([6, 10, 8, 13, 9])
+    )
+    with pikepdf.Pdf.new() as pdf:
+        font = _make_font(pdf)
+        fm_mixed = pdf.make_stream(
+            b"0 0 0 rg BT /F1 12 Tf 60 720 Td (FormKeepBody) Tj ET\n"
+            + b"/GS45 gs 0.25 0.78 0.35 rg\n"
+            + b"".join(_synthetic_curved_glyph(140 + i * 58, 280 + i * 58, 18, nc) for i, nc in enumerate([7, 10, 13, 8, 11]))
+        )
+        fm_mixed[pikepdf.Name.Type] = pikepdf.Name.XObject
+        fm_mixed[pikepdf.Name.Subtype] = pikepdf.Name.Form
+        fm_mixed[pikepdf.Name.BBox] = [0, 0, 600, 800]
+        fm_mixed[pikepdf.Name.Resources] = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=font),
+            ExtGState=pikepdf.Dictionary(GS45=pikepdf.Dictionary(ca=0.45, CA=1.0)),
+        )
+        pg = pdf.add_blank_page(page_size=(600, 800))
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=font),
+            XObject=pikepdf.Dictionary(FmMix=pdf.make_indirect(fm_mixed)),
+            ExtGState=pikepdf.Dictionary(GS45=pikepdf.Dictionary(ca=0.45, CA=1.0)),
+        )
+        pg.Contents = pdf.make_stream(
+            b"q /GS45 gs 0.28 0.83 0.35 rg " + compound_subpaths + b"Q\n"
+            b"q /GS45 gs 0.28 0.83 0.35 rg " + vert_ops + b"Q\n"
+            b"q /GS45 gs 0.28 0.83 0.35 rg 0.28 0.83 0.35 RG " + bstar_ops + b"Q\n"
+            b"/FmMix Do\n/FmMix Do\n"
+            b"0 0 0 rg BT /F1 12 Tf 285 380 Td (OverlapBodyLine) Tj ET\n"
+        )
+        pdf.save(var_in)
+
+    st_v = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(var_in, var_out)
+    # 3 page-level clusters (compound + vertical + B*) + 2 kept-Form calls hitting form_clone_cache = 5
+    assert st_v["watermarks_removed"] == 5
+    txt_v = _extract_pdf_text(var_out, 0)
+    assert "FormKeepBody" in txt_v
+    assert "OverlapBodyLine" in txt_v
+    ren_v = _render_rgb01(var_out, 0, scale=1.0)
+    assert int(np.sum((ren_v[..., 1] - np.maximum(ren_v[..., 0], ren_v[..., 2])) > 0.03)) == 0
+
+
+def test_pdf_layer5_false_positive_guards(tmp_path: Path) -> None:
+    """Verify Layer 5 preserves scatter plots, Venn/Multiply, flowcharts, pie charts, margin logos, and dark-bg logos."""
+    # A) Light-page vector charts/diagrams that must survive completely
+    inp = tmp_path / "l5_guards.pdf"
+    out = tmp_path / "l5_guards_clean.pdf"
+
+    # Uniform scatter (8 identical 4-curve translucent circles)
+    uniform_scatter = b"".join(
+        _synthetic_curved_glyph(120 + (i % 4) * 50, 560 + (i // 4) * 45, 10, 4) for i in range(8)
+    )
+    # Mixed-marker scatter (random non-collinear positions, varied curve counts)
+    pts_mix = [(140, 220, 4), (210, 390, 6), (270, 250, 8), (340, 410, 5), (390, 210, 7), (450, 360, 9), (190, 320, 10)]
+    mixed_scatter = b"".join(_synthetic_curved_glyph(x, y, 12, nc) for x, y, nc in pts_mix)
+    # 4-circle compound Venn diagram rendered with BM /Multiply at ca=1.0
+    venn_comp = b" ".join(
+        _synthetic_curved_glyph(cx, cy, 45, 4, paint_op=b"").strip()
+        for cx, cy in [(260, 500), (310, 500), (260, 460), (310, 460)]
+    ) + b" f*\n"
+    # Horizontal 4-node rounded-rect flowchart (4 curves per node overlapping label text)
+    flow_ops = b"".join(_synthetic_curved_glyph(110 + i * 120, 150, 32, 4) for i in range(4))
+    # Monochrome pie wedges sharing center (450, 600)
+    pie_ops = b"".join(
+        _synthetic_curved_glyph(450 + dx, 600 + dy, 25, nc)
+        for dx, dy, nc in [(0, 10, 5), (10, 0, 7), (0, -10, 9), (-10, 0, 11), (5, 5, 6)]
+    )
+    # Repeated header curved logo in top margin (y=755)
+    hdr_logo = b"".join(_synthetic_curved_glyph(250 + i * 28, 755, 8, nc) for i, nc in enumerate([6, 8, 10, 12]))
+
+    with pikepdf.Pdf.new() as pdf:
+        res = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=_make_font(pdf)),
+            ExtGState=pikepdf.Dictionary(
+                GS45=pikepdf.Dictionary(ca=0.45),
+                GSMul=pikepdf.Dictionary(ca=1.0, BM=pikepdf.Name.Multiply),
+            ),
+        )
+        for _ in range(2):
+            pg = pdf.add_blank_page(page_size=(600, 800))
+            pg.Resources = res
+            pg.Contents = pdf.make_stream(
+                b"q /GS45 gs 0.2 0.4 0.8 rg " + uniform_scatter + b"Q\n"
+                b"q /GS45 gs 0.8 0.3 0.2 rg " + mixed_scatter + b"Q\n"
+                b"q /GSMul gs 0.3 0.5 0.9 rg " + venn_comp + b"Q\n"
+                b"q /GS45 gs 0.3 0.6 0.8 rg " + flow_ops + b"Q\n"
+                b"q /GS45 gs 0.5 0.5 0.5 rg " + pie_ops + b"Q\n"
+                b"q /GS45 gs 0.2 0.6 0.3 rg " + hdr_logo + b"Q\n"
+                b"0 0 0 rg BT /F1 10 Tf 100 150 Td (NodeA) Tj 120 0 Td (NodeB) Tj 120 0 Td (NodeC) Tj 120 0 Td (NodeD) Tj ET\n"
+            )
+        pdf.save(inp)
+
+    st = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(inp, out)
+    assert st["watermarks_removed"] == 0, f"False positive Layer 5 removal occurred: {st}"
+
+    # B) Already-dark PDF with opaque pale diagonal curved logo -> dark-surface guard must preserve it
+    dark_in = tmp_path / "l5_dark_logo.pdf"
+    dark_out = tmp_path / "l5_dark_logo_out.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        res = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=_make_font(pdf)))
+        pale_diag = b"".join(
+            _synthetic_curved_glyph(140 + i * 58, 260 + i * 58, 20, nc) for i, nc in enumerate([7, 11, 8, 13, 9])
+        )
+        for _ in range(2):
+            pg = pdf.add_blank_page(page_size=(600, 800))
+            pg.Resources = res
+            pg.Contents = pdf.make_stream(
+                b"q 0.086 0.094 0.114 rg 0 0 600 800 re f Q\n"
+                b"q 0.85 0.85 0.85 rg " + pale_diag + b"Q\n"
+                b"0.9 0.9 0.9 rg BT /F1 14 Tf 180 400 Td (Dark Slide Body) Tj ET\n"
+            )
+        pdf.save(dark_in)
+
+    st_d = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(dark_in, dark_out)
+    assert st_d["skipped_dark"] == 2
+    assert st_d["watermarks_removed"] == 0, f"Opaque pale curved logo on dark page was falsely removed: {st_d}"
+
+
+def test_pdf_layer2_layer3_and_enhancer_realworld_false_positive_guards(tmp_path: Path) -> None:
+    """Guard tiny figure overlays, dark corner badges, soft black drop shadows, stroke-only Forms, and clipped headings."""
+    src = tmp_path / "rw_guards.pdf"
+    out = tmp_path / "rw_guards_clean.pdf"
+
+    # Dark corner badge (p02_l ~ 0.01, sm_alpha ~ 0.32)
+    badge = Image.new("RGBA", (60, 60), (5, 10, 20, 82))
+    # Soft black drop-shadow (p02_l ~ 0.09, sm_alpha ~ 0.32, white border around shadow)
+    shadow = Image.new("RGBA", (180, 140), (255, 255, 255, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.rectangle([10, 10, 170, 130], fill=(20, 20, 20, 82))
+    # Tiny translucent attention-weight highlight bar (cov < 0.03)
+    tiny_bar = Image.new("RGBA", (16, 40), (140, 90, 180, 255))
+
+    with pikepdf.Pdf.new() as pdf:
+        font = _make_font(pdf)
+        im_badge = pdf.make_indirect(make_pdf_image_xobject(pdf, badge, prefer_jpeg=False))
+        im_shadow = pdf.make_indirect(make_pdf_image_xobject(pdf, shadow, prefer_jpeg=False))
+        im_bar = pdf.make_indirect(make_pdf_image_xobject(pdf, tiny_bar, prefer_jpeg=False))
+
+        # Stroke-only diagonal transparency-group Form (like attention-head connector line)
+        fm_line = pdf.make_stream(b"0.58 0.404 0.741 RG 1.5 w 0 0 m 225 -180 l S")
+        fm_line[pikepdf.Name.Type] = pikepdf.Name.XObject
+        fm_line[pikepdf.Name.Subtype] = pikepdf.Name.Form
+        fm_line[pikepdf.Name.BBox] = [-5, -185, 230, 5]
+        fm_line[pikepdf.Name.Group] = pikepdf.Dictionary(S=pikepdf.Name("/Transparency"))
+
+        pg = pdf.add_blank_page(page_size=(600, 800))
+        pg.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=font),
+            XObject=pikepdf.Dictionary(ImBadge=im_badge, ImShadow=im_shadow, ImBar=im_bar, FmLine=pdf.make_indirect(fm_line)),
+            ExtGState=pikepdf.Dictionary(GS15=pikepdf.Dictionary(ca=0.15, CA=0.15)),
+        )
+        pg.Contents = pdf.make_stream(
+            # Dark corner badge in bottom-right
+            b"q 50 0 0 50 530 20 cm /ImBadge Do Q\n"
+            # Soft drop shadow in center behind illustration
+            b"q 240 0 0 210 180 280 cm /ImShadow Do Q\n"
+            # Tiny translucent bar (cov < 0.03)
+            b"q /GS15 gs 20 0 0 60 280 400 cm /ImBar Do Q\n"
+            # Stroke-only translucent diagonal connector Form
+            b"q /GS15 gs 1 0 0 1 180 560 cm /FmLine Do Q\n"
+            # Clipped-out invisible dark heading text (must NOT receive floating enhancer rule!)
+            b"q 0 0 1 1 re W n 0 0 0 rg BT /F1 22 Tf 80 680 Td (ClippedInvisibleTitle) Tj ET Q\n"
+            # Visible body text
+            b"0 0 0 rg BT /F1 11 Tf 60 620 Td (Normal visible paragraph body text for enhancement gate check.) Tj ET\n"
+        )
+        pdf.save(src)
+
+    st = DarkModeConverter("warm-charcoal", watermarks="remove", enhance="always").convert(src, out)
+    assert st["watermarks_removed"] == 0, f"False positive removal occurred: {st}"
+
+    # Verify clipped invisible heading did NOT get promoted to outlines or get a stray gold left_bar
+    doc = pdfium.PdfDocument(str(out))
+    toc = [t.get_title() for t in doc.get_toc()]
+    doc.close()
+    assert not any("ClippedInvisibleTitle" in t for t in toc)
+    with pikepdf.open(out) as chk:
+        insts = pikepdf.parse_content_stream(chk.pages[0])
+        for ins in insts:
+            if str(ins.operator) == "re" and len(ins.operands) == 4:
+                x, y, w, h = [float(v) for v in ins.operands]
+                assert not (65 < x < 90 and 660 < y < 710 and 1.0 < w < 4.0 and h > 10.0), "Stray rule drawn for clipped heading!"

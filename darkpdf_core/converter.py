@@ -995,11 +995,78 @@ class _WmTextCluster:
 
 
 @dataclass
+class _WmPathItem:
+    container_key: Any
+    start_idx: int
+    end_idx: int
+    page_idx: int
+    vbbox: BBox
+    area: float
+    explicit_ca: float
+    explicit_CA: float
+    bm_name: Optional[str]
+    fill_rgb: RGB
+    orig_y: float
+    surf_orig_y: float
+    surf_mapped_rgb: RGB
+    curve_count: int
+    line_count: int
+    subpath_count: int
+    is_stroke_only: bool
+    is_rotated_thin_rect: bool
+    subpath_records: Tuple[Tuple[float, float, int, int], ...]
+    elem_id: int
+    has_stroke: bool = False
+
+
+_PATH_OPS_AND_PAINT = frozenset({
+    "m", "l", "c", "v", "y", "re", "h",
+    "f", "F", "f*", "B", "B*", "b", "b*", "S", "s",
+})
+
+
+def _pca_line_metrics(points: Sequence[Tuple[float, float]]) -> Tuple[float, float, float]:
+    """Return (explained_ratio, folded_angle_deg_0_90, ortho_rms_norm) via 2D PCA."""
+    n = len(points)
+    if n < 3:
+        return (0.0, 0.0, 1.0)
+    mx = sum(p[0] for p in points) / n
+    my = sum(p[1] for p in points) / n
+    sxx = 0.0
+    syy = 0.0
+    sxy = 0.0
+    for px, py in points:
+        dx = px - mx
+        dy = py - my
+        sxx += dx * dx
+        syy += dy * dy
+        sxy += dx * dy
+    sxx /= n
+    syy /= n
+    sxy /= n
+    trace = sxx + syy
+    if trace <= 1e-9:
+        return (0.0, 0.0, 1.0)
+    disc = math.sqrt(max(0.0, (sxx - syy) ** 2 + 4.0 * sxy * sxy))
+    l1 = 0.5 * (trace + disc)
+    l2 = max(0.0, 0.5 * (trace - disc))
+    explained = l1 / trace
+    ortho_norm = math.sqrt(l2) / max(math.sqrt(l1), 1e-6)
+    ang_rad = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+    ang_deg = abs(math.degrees(ang_rad))
+    if ang_deg > 90.0:
+        ang_deg = 180.0 - ang_deg
+    return (explained, ang_deg, ortho_norm)
+
+
+@dataclass
 class _WmPlan:
     do_strip_keys: set = field(default_factory=set)
     text_strip_keys: set = field(default_factory=set)
     text_adv_map: Dict[Tuple[Any, int], float] = field(default_factory=dict)
     text_cluster_count_by_container: Dict[Any, int] = field(default_factory=dict)
+    path_strip_spans_by_container: Dict[Any, List[Tuple[int, int]]] = field(default_factory=dict)
+    path_cluster_count_by_container: Dict[Any, int] = field(default_factory=dict)
     bdc_spans_by_container: Dict[Any, List[_WmBdcSpan]] = field(default_factory=dict)
     kept_form_calls: Dict[Tuple[Any, int], Tuple[pikepdf.Stream, Any, Any]] = field(default_factory=dict)
     annot_remove_by_page: Dict[int, set] = field(default_factory=dict)
@@ -2031,17 +2098,19 @@ class DarkModeConverter:
         pdf: pikepdf.Pdf,
         progress_callback: Optional[Callable[[ProgressUpdate], None]] = None,
     ) -> _WmPlan:
-        """Two-stage prescan identifying Layer 1-4 PDF watermarks without false positives."""
+        """Two-stage prescan identifying Layer 1-5 PDF watermarks without false positives."""
         num_pages = len(pdf.pages)
         plan = _WmPlan()
 
         img_placements: List[_WmImagePlacement] = []
         form_placements: List[_WmFormPlacement] = []
         text_clusters: List[_WmTextCluster] = []
+        path_items: List[_WmPathItem] = []
         bdc_spans: List[_WmBdcSpan] = []
 
         page_bbox_indices: List[_BBoxIndex] = [_BBoxIndex(cell_size=24.0, tol=1.0) for _ in range(num_pages)]
         obvious_wm_ids_by_page: List[set[int]] = [set() for _ in range(num_pages)]
+        path_ids_by_page: List[set[int]] = [set() for _ in range(num_pages)]
         form_call_links: Dict[Any, List[Tuple[Any, int, pikepdf.Stream]]] = {}
 
         next_elem_id = 0
@@ -2088,7 +2157,18 @@ class DarkModeConverter:
 
             pts: List[Tuple[float, float]] = []
             subpath_count = 0
+            nondeg_subpath_count = 0
             has_curves = False
+            has_rect_op = False
+            last_re_dims: Optional[Tuple[float, float]] = None
+            curve_count = 0
+            line_count = 0
+            path_start_idx: Optional[int] = None
+            cur_subpath_pts: List[Tuple[float, float]] = []
+            cur_subpath_c = 0
+            cur_subpath_l = 0
+            cur_subpath_has_geom = False
+            subpath_records: List[Tuple[float, float, int, int]] = []
             pending_clip = False
             cur_pt = (0.0, 0.0)
             subpath_start = (0.0, 0.0)
@@ -2121,11 +2201,37 @@ class DarkModeConverter:
                     return
                 painted_vbbox = vb if painted_vbbox is None else _union_bbox(painted_vbbox, vb)
 
+            def flush_subpath() -> None:
+                nonlocal nondeg_subpath_count, cur_subpath_pts, cur_subpath_c, cur_subpath_l, cur_subpath_has_geom
+                if cur_subpath_has_geom and cur_subpath_pts:
+                    nondeg_subpath_count += 1
+                    sb = _intersect_bbox(_xf_bbox(cur_subpath_pts, state.ctm), state.clip_bbox)
+                    svb = _to_visual_bbox(_intersect_bbox(sb, crop), crop, page_rot)
+                    subpath_records.append((0.5 * (svb[0] + svb[2]), 0.5 * (svb[1] + svb[3]), cur_subpath_c, cur_subpath_l))
+                cur_subpath_pts = []
+                cur_subpath_c = 0
+                cur_subpath_l = 0
+                cur_subpath_has_geom = False
+
             def reset_path() -> None:
-                nonlocal pts, subpath_count, has_curves, pending_clip
+                nonlocal pts, subpath_count, nondeg_subpath_count, has_curves, has_rect_op, last_re_dims
+                nonlocal curve_count, line_count, path_start_idx
+                nonlocal cur_subpath_pts, cur_subpath_c, cur_subpath_l, cur_subpath_has_geom
+                nonlocal subpath_records, pending_clip
                 pts = []
                 subpath_count = 0
+                nondeg_subpath_count = 0
                 has_curves = False
+                has_rect_op = False
+                last_re_dims = None
+                curve_count = 0
+                line_count = 0
+                path_start_idx = None
+                cur_subpath_pts = []
+                cur_subpath_c = 0
+                cur_subpath_l = 0
+                cur_subpath_has_geom = False
+                subpath_records = []
                 pending_clip = False
 
             for inst_idx, inst in enumerate(insts):
@@ -2192,6 +2298,8 @@ class DarkModeConverter:
 
                 if op == "EMC":
                     flush_cluster()
+                    if path_start_idx is not None:
+                        reset_path()
                     if mc_stack:
                         is_wm_tag, span_meta = mc_stack.pop()
                         if is_wm_tag and span_meta is not None:
@@ -2214,38 +2322,82 @@ class DarkModeConverter:
 
                 if self._apply_nonpaint_state_op(op, args, state, stack, resources, parent_resources, extgs, font_meta_ref, font_key_ref):
                     if op == "Q":
+                        if path_start_idx is not None:
+                            reset_path()
                         for flag, meta in mc_stack:
                             if flag and meta is not None:
                                 meta["min_q"] = min(meta["min_q"], len(stack))
                     continue
 
                 if op == "m" and len(args) >= 2:
+                    if path_start_idx is None:
+                        path_start_idx = inst_idx
+                    flush_subpath()
                     cur_pt = (float(args[0]), float(args[1]))
                     subpath_start = cur_pt
                     subpath_count += 1
                     pts.append(cur_pt)
+                    cur_subpath_pts.append(cur_pt)
                 elif op == "l" and len(args) >= 2:
+                    if path_start_idx is None:
+                        path_start_idx = inst_idx
                     cur_pt = (float(args[0]), float(args[1]))
                     pts.append(cur_pt)
+                    cur_subpath_pts.append(cur_pt)
+                    line_count += 1
+                    cur_subpath_l += 1
+                    cur_subpath_has_geom = True
                 elif op == "c" and len(args) >= 6:
+                    if path_start_idx is None:
+                        path_start_idx = inst_idx
                     has_curves = True
                     p1, p2, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3])), (float(args[4]), float(args[5]))
                     pts.extend([p1, p2, p3])
+                    cur_subpath_pts.extend([p1, p2, p3])
+                    curve_count += 1
+                    cur_subpath_c += 1
+                    cur_subpath_has_geom = True
                     cur_pt = p3
                 elif op == "v" and len(args) >= 4:
+                    if path_start_idx is None:
+                        path_start_idx = inst_idx
                     has_curves = True
                     p2, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
                     pts.extend([cur_pt, p2, p3])
+                    cur_subpath_pts.extend([cur_pt, p2, p3])
+                    curve_count += 1
+                    cur_subpath_c += 1
+                    cur_subpath_has_geom = True
                     cur_pt = p3
                 elif op == "y" and len(args) >= 4:
+                    if path_start_idx is None:
+                        path_start_idx = inst_idx
                     has_curves = True
                     p1, p3 = (float(args[0]), float(args[1])), (float(args[2]), float(args[3]))
                     pts.extend([p1, p3])
+                    cur_subpath_pts.extend([p1, p3])
+                    curve_count += 1
+                    cur_subpath_c += 1
+                    cur_subpath_has_geom = True
                     cur_pt = p3
                 elif op == "re" and len(args) >= 4:
+                    if path_start_idx is None:
+                        path_start_idx = inst_idx
+                    flush_subpath()
+                    has_rect_op = True
                     x, y, w, h = float(args[0]), float(args[1]), float(args[2]), float(args[3])
+                    last_re_dims = (
+                        abs(w) * math.hypot(state.ctm[0], state.ctm[1]),
+                        abs(h) * math.hypot(state.ctm[2], state.ctm[3]),
+                    )
                     subpath_count += 1
-                    pts.extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
+                    rpts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+                    pts.extend(rpts)
+                    if abs(w) > 1e-4 and abs(h) > 1e-4:
+                        cur_subpath_pts.extend(rpts)
+                        cur_subpath_l += 4
+                        cur_subpath_has_geom = True
+                        flush_subpath()
                     cur_pt = (x, y)
                     subpath_start = cur_pt
                 elif op == "h":
@@ -2266,16 +2418,25 @@ class DarkModeConverter:
                             if flag and meta is not None and len(stack) <= meta["entry_q"]:
                                 meta["clip_leaked"] = True
                     if pts:
+                        flush_subpath()
                         raw_bbox = _xf_bbox(pts, state.ctm)
                         bbox = _intersect_bbox(raw_bbox, state.clip_bbox)
+                        clamped_bbox = _intersect_bbox(bbox, crop)
                         pw, ph = bbox[2] - bbox[0], bbox[3] - bbox[1]
                         area = pw * ph
-                        vb = _to_visual_bbox(bbox, crop, page_rot)
+                        vb = _to_visual_bbox(clamped_bbox, crop, page_rot)
                         record_painted(vb)
                         does_fill = op in ("f", "F", "f*", "B", "B*", "b", "b*")
                         does_stroke = op in ("S", "s", "B", "B*", "b", "b*")
+                        explicit_fill_ca = state.ca * state.group_alpha_mult
+                        explicit_str_ca = state.CA * state.group_CA_mult
                         eff_fill_ca = min(state.ca, state.bm_alpha_cap) * state.group_alpha_mult
                         eff_str_ca = min(state.CA, state.bm_alpha_cap) * state.group_CA_mult
+                        path_eid: Optional[int] = None
+
+                        cx_s = 0.5 * (bbox[0] + bbox[2])
+                        cy_s = 0.5 * (bbox[1] + bbox[3])
+                        under_surf = surface_stack.lookup(cx_s, cy_s)
 
                         if does_fill and state.raw_fill is not None:
                             oy = wcag_luminance(state.raw_fill)
@@ -2285,28 +2446,117 @@ class DarkModeConverter:
                                 has_opaque_fills = True
                             if not cur_layer1:
                                 is_thin_ortho = (not has_curves) and subpath_count <= 2 and len(pts) <= 10 and min(pw, ph) <= 2.5 and max(pw, ph) >= 12.0 and area < 400.0
-                                is_surface = (not is_thin_ortho) and ((area >= 400.0) or ((not has_curves) and min(pw, ph) >= 6.0 and area >= 120.0))
-                                if area >= 0.65 * crop_area and oy > 0.80:
+                                is_wm_like_surf = (
+                                    (not has_rect_op)
+                                    and (explicit_fill_ca <= 0.65 or (has_curves and oy >= 0.45))
+                                )
+                                is_surface = (
+                                    (not is_thin_ortho)
+                                    and (not is_wm_like_surf)
+                                    and ((area >= 400.0) or ((not has_curves) and min(pw, ph) >= 6.0 and area >= 120.0))
+                                )
+                                if area >= 0.65 * crop_area and oy > 0.80 and explicit_fill_ca > 0.65:
                                     surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=self.theme.bg, orig_Y=1.0))
                                 elif is_surface:
-                                    cx_s = 0.5 * (bbox[0] + bbox[2])
-                                    cy_s = 0.5 * (bbox[1] + bbox[3])
-                                    under = surface_stack.lookup(cx_s, cy_s)
-                                    mapped_f = map_color(state.raw_fill, "surface", self.theme, under.mapped_rgb, under.orig_Y)
+                                    mapped_f = map_color(state.raw_fill, "surface", self.theme, under_surf.mapped_rgb, under_surf.orig_Y)
                                     surface_stack.append(PaintedSurface(bbox=bbox, mapped_rgb=mapped_f, orig_Y=oy))
                                 if area < 0.02 * crop_area or does_stroke or is_thin_ortho:
-                                    eid = alloc_id()
-                                    inner_content_ids.add(eid)
-                                    page_bbox_indices[p_idx].add(eid, vb)
+                                    path_eid = alloc_id()
+                                    inner_content_ids.add(path_eid)
+                                    page_bbox_indices[p_idx].add(path_eid, vb)
                         if does_stroke and state.raw_stroke is not None:
                             has_strokes = True
                             oys = wcag_luminance(state.raw_stroke)
                             min_orig_y = min(min_orig_y, oys)
                             inner_eff_ca_max = max(inner_eff_ca_max, eff_str_ca)
-                            if not cur_layer1:
-                                eid = alloc_id()
-                                inner_content_ids.add(eid)
-                                page_bbox_indices[p_idx].add(eid, vb)
+                            if not cur_layer1 and path_eid is None:
+                                path_eid = alloc_id()
+                                inner_content_ids.add(path_eid)
+                                page_bbox_indices[p_idx].add(path_eid, vb)
+
+                        # Layer 5 candidate capture (flattened outlined-glyph / translucent vector-path watermarks)
+                        if (not cur_layer1) and (not pending_clip) and path_start_idx is not None and 4.0 <= area:
+                            max_area_frac = 0.85 if (has_curves and nondeg_subpath_count >= 4) else 0.70
+                            vb_w = vb[2] - vb[0]
+                            vb_h = vb[3] - vb[1]
+                            is_rot_thin_re = (
+                                has_rect_op
+                                and does_fill
+                                and state.raw_fill is not None
+                                and abs(state.ctm[1]) > 0.05
+                                and last_re_dims is not None
+                                and min(last_re_dims[0], last_re_dims[1]) < 0.04 * min(vis_w, vis_h)
+                                and vb_w > 0.0
+                                and vb_h > 0.0
+                                and area < 0.15 * crop_area
+                            )
+                            if area < max_area_frac * crop_area and vb_w > 0.0 and vb_h > 0.0:
+                                cand_rgb: Optional[RGB] = None
+                                is_stroke_only = False
+                                ok_cand = False
+                                if does_fill and state.raw_fill is not None:
+                                    oy_c = wcag_luminance(state.raw_fill)
+                                    if is_rot_thin_re:
+                                        if explicit_fill_ca <= 0.65 or oy_c >= 0.30:
+                                            cand_rgb = state.raw_fill
+                                            ok_cand = True
+                                    elif not has_rect_op:
+                                        is_b_ok = True
+                                        if does_stroke and state.raw_stroke is not None:
+                                            oy_s = wcag_luminance(state.raw_stroke)
+                                            is_b_ok = (
+                                                explicit_fill_ca <= 0.55
+                                                or explicit_str_ca <= 0.65
+                                                or state.line_width <= 0.01
+                                                or abs(oy_s - oy_c) <= 0.25
+                                            )
+                                        if is_b_ok and (
+                                            (0.0 < explicit_fill_ca <= 0.65)
+                                            or (explicit_fill_ca > 0.65 and has_curves and oy_c >= 0.30)
+                                        ):
+                                            cand_rgb = state.raw_fill
+                                            ok_cand = True
+                                elif (not does_fill) and does_stroke and (not has_rect_op) and has_curves and state.raw_stroke is not None:
+                                    if 0.0 < explicit_str_ca <= 0.55:
+                                        cand_rgb = state.raw_stroke
+                                        is_stroke_only = True
+                                        ok_cand = True
+
+                                if ok_cand and cand_rgb is not None:
+                                    if path_eid is None:
+                                        path_eid = alloc_id()
+                                        inner_content_ids.add(path_eid)
+                                    if (not is_rot_thin_re) and (
+                                        (not is_stroke_only and explicit_fill_ca <= 0.35)
+                                        or (is_stroke_only and explicit_str_ca <= 0.35)
+                                    ):
+                                        obvious_wm_ids_by_page[p_idx].add(path_eid)
+                                    path_ids_by_page[p_idx].add(path_eid)
+                                    path_items.append(
+                                        _WmPathItem(
+                                            container_key=container_key,
+                                            start_idx=path_start_idx,
+                                            end_idx=inst_idx,
+                                            page_idx=p_idx,
+                                            vbbox=vb,
+                                            area=area,
+                                            explicit_ca=explicit_fill_ca if not is_stroke_only else explicit_str_ca,
+                                            explicit_CA=explicit_str_ca,
+                                            bm_name=state.bm_name,
+                                            fill_rgb=cand_rgb,
+                                            orig_y=wcag_luminance(cand_rgb),
+                                            surf_orig_y=under_surf.orig_Y,
+                                            surf_mapped_rgb=under_surf.mapped_rgb,
+                                            curve_count=curve_count,
+                                            line_count=line_count,
+                                            subpath_count=nondeg_subpath_count,
+                                            is_stroke_only=is_stroke_only,
+                                            is_rotated_thin_rect=is_rot_thin_re,
+                                            subpath_records=tuple(subpath_records),
+                                            elem_id=path_eid,
+                                            has_stroke=does_stroke,
+                                        )
+                                    )
                     reset_path()
 
                 elif op == "sh" and args and shading_map and args[0] in shading_map:
@@ -2750,11 +3000,15 @@ class DarkModeConverter:
             rep_img = num_pages >= 2 and len(img_pages_map.get(ip.og, ())) >= rep_thresh
 
             is_wm = False
-            if ip.eff_ca <= 0.30 and (ip.cov >= 0.03 or ip.in_center or sm_alpha <= 0.35):
+            if ip.eff_ca <= 0.30 and ip.cov >= 0.03 and (ip.in_center or ip.cov >= 0.15):
                 is_wm = True
-            elif sm_alpha <= 0.35:
+            elif sm_alpha <= 0.35 and ip.cov >= 0.08 and ip.in_center and (
+                p02_l >= 0.25 or (rep_img and overlaps_body and sm_alpha <= 0.22)
+            ):
                 is_wm = True
-            elif sm_alpha <= 0.55 and ip.cov >= 0.10 and ip.in_center and (rep_img or p02_l >= 0.45 or overlaps_body):
+            elif sm_alpha <= 0.55 and ip.cov >= 0.10 and ip.in_center and (
+                rep_img or p02_l >= 0.45 or (overlaps_body and p02_l >= 0.25)
+            ):
                 is_wm = True
             elif rep_img and ip.cov >= 0.15 and ip.in_center and (
                 sm_alpha <= 0.55
@@ -2794,7 +3048,18 @@ class DarkModeConverter:
             is_wm = False
             if fp.in_layer1:
                 is_wm = True
-            elif (fp.eff_ca <= 0.30 or (fp.eff_CA <= 0.30 and fp.has_strokes and not fp.has_opaque_fills)) and fp.area >= 0.05 * crop_area_p:
+            elif fp.eff_ca <= 0.30 and fp.in_center and fp.area >= 0.05 * crop_area_p and (
+                rep_form or fp.has_diagonal_text or all_imgs_wm_here or fp.has_opaque_fills or not fp.has_strokes
+            ):
+                is_wm = True
+            elif (
+                fp.eff_CA <= 0.30
+                and fp.has_strokes
+                and not fp.has_opaque_fills
+                and fp.in_center
+                and fp.area >= 0.08 * crop_area_p
+                and (rep_form or fp.has_diagonal_text)
+            ):
                 is_wm = True
             elif (
                 0.30 < fp.eff_ca <= 0.55
@@ -2873,6 +3138,293 @@ class DarkModeConverter:
                     plan.text_adv_map[(tc.container_key, idx)] = adv
                 plan.text_cluster_count_by_container[tc.container_key] = plan.text_cluster_count_by_container.get(tc.container_key, 0) + 1
 
+        # Evaluate Layer 5: Flattened outlined-glyph / translucent vector-path watermarks
+        if path_items:
+            page_vis_dims: Dict[int, Tuple[float, float]] = {}
+            for p_i in {pi.page_idx for pi in path_items}:
+                cp, _ = _get_page_boxes(pdf.pages[p_i])
+                page_vis_dims[p_i] = _visual_dims(cp, int(pdf.pages[p_i].get("/Rotate", 0)) % 360)
+
+            # O(N) prototype bucketing for cross-page repetition (Path A)
+            # proto tuple: [cx, cy, w, h, ca, rgb, c_cnt, l_cnt, s_cnt, set_of_pages]
+            proto_buckets: Dict[Tuple[bool, bool, int], List[List[Any]]] = {}
+            item_proto_id: Dict[int, Tuple[Tuple[bool, bool, int], int]] = {}
+            non_re_paths = [pi for pi in path_items if not pi.is_rotated_thin_rect]
+            rot_re_paths_by_ck: Dict[Any, List[_WmPathItem]] = {}
+            for pi in path_items:
+                if pi.is_rotated_thin_rect:
+                    rot_re_paths_by_ck.setdefault(pi.container_key, []).append(pi)
+
+            if num_pages >= 2:
+                for pi in non_re_paths:
+                    vw, vh = page_vis_dims[pi.page_idx]
+                    vw = max(1.0, vw)
+                    vh = max(1.0, vh)
+                    cx = (0.5 * (pi.vbbox[0] + pi.vbbox[2])) / vw
+                    cy = (0.5 * (pi.vbbox[1] + pi.vbbox[3])) / vh
+                    pw_n = (pi.vbbox[2] - pi.vbbox[0]) / vw
+                    ph_n = (pi.vbbox[3] - pi.vbbox[1]) / vh
+                    bx = int(cx / 0.04)
+                    is_curved = pi.curve_count > 0
+                    matched_key: Optional[Tuple[Tuple[bool, bool, int], int]] = None
+                    for nb in (bx - 1, bx, bx + 1):
+                        bk = (pi.is_stroke_only, is_curved, nb)
+                        plist = proto_buckets.get(bk)
+                        if not plist:
+                            continue
+                        for pidx, pr in enumerate(plist):
+                            if (
+                                abs(cx - pr[0]) <= 0.02
+                                and abs(cy - pr[1]) <= 0.02
+                                and abs(pw_n - pr[2]) <= 0.02
+                                and abs(ph_n - pr[3]) <= 0.02
+                                and abs(pi.explicit_ca - pr[4]) <= 0.025
+                                and max(
+                                    abs(pi.fill_rgb[0] - pr[5][0]),
+                                    abs(pi.fill_rgb[1] - pr[5][1]),
+                                    abs(pi.fill_rgb[2] - pr[5][2]),
+                                ) <= 0.04
+                                and abs(pi.curve_count - pr[6]) <= max(1.0, 0.15 * max(pi.curve_count, pr[6]))
+                                and abs(pi.line_count - pr[7]) <= max(1.0, 0.15 * max(pi.line_count, pr[7]))
+                                and abs(pi.subpath_count - pr[8]) <= max(1, int(0.15 * max(pi.subpath_count, pr[8])))
+                            ):
+                                pr[9].add(pi.page_idx)
+                                matched_key = (bk, pidx)
+                                break
+                        if matched_key is not None:
+                            break
+                    if matched_key is None:
+                        bk = (pi.is_stroke_only, is_curved, bx)
+                        plist = proto_buckets.setdefault(bk, [])
+                        plist.append([cx, cy, pw_n, ph_n, pi.explicit_ca, pi.fill_rgb, pi.curve_count, pi.line_count, pi.subpath_count, {pi.page_idx}])
+                        matched_key = (bk, len(plist) - 1)
+                    item_proto_id[id(pi)] = matched_key
+
+            # Group non-re items per container by tolerance style matching
+            paths_by_ck: Dict[Any, List[_WmPathItem]] = {}
+            for pi in non_re_paths:
+                paths_by_ck.setdefault(pi.container_key, []).append(pi)
+
+            def _in_center_l5(vb: BBox, vw: float, vh: float) -> bool:
+                margin = 0.16 if vw > vh else 0.12
+                return (
+                    vb[2] > margin * vw
+                    and vb[0] < (1.0 - margin) * vw
+                    and vb[3] > margin * vh
+                    and vb[1] < (1.0 - margin) * vh
+                )
+
+            def _rgb_sat(rgb: RGB) -> float:
+                mx = max(rgb)
+                return (mx - min(rgb)) / mx if mx > 1e-6 else 0.0
+
+            def _group_union_bbox(grp: Sequence[_WmPathItem]) -> BBox:
+                return (
+                    min(p.vbbox[0] for p in grp),
+                    min(p.vbbox[1] for p in grp),
+                    max(p.vbbox[2] for p in grp),
+                    max(p.vbbox[3] for p in grp),
+                )
+
+            def _is_group_collinear(grp: Sequence[_WmPathItem]) -> Tuple[bool, bool]:
+                """Return (is_collinear, is_diagonal_collinear)."""
+                if len(grp) == 1:
+                    recs = grp[0].subpath_records
+                    pts_c = [(r[0], r[1]) for r in recs]
+                else:
+                    pts_c = [(0.5 * (p.vbbox[0] + p.vbbox[2]), 0.5 * (p.vbbox[1] + p.vbbox[3])) for p in grp]
+                if len(pts_c) < 3:
+                    return (False, False)
+                expl, ang, ortho = _pca_line_metrics(pts_c)
+                is_col = (expl >= 0.94) and (ortho <= 0.25)
+                is_diag = is_col and (12.0 <= ang <= 78.0)
+                return (is_col, is_diag)
+
+            def _shape_variety_ok(grp: Sequence[_WmPathItem], min_req_4: int = 2) -> bool:
+                if len(grp) == 1:
+                    recs = grp[0].subpath_records
+                    if len(recs) < 4:
+                        return False
+                    uniq = {(r[2], r[3]) for r in recs}
+                    return len(uniq) >= (min_req_4 if len(recs) == 4 else 3)
+                uniq_g = {(p.curve_count, p.line_count, p.subpath_count) for p in grp}
+                if len(grp) == 4:
+                    return len(uniq_g) >= min_req_4
+                if len(grp) >= 5:
+                    return len(uniq_g) >= 3
+                return True
+
+            for ck, c_items in paths_by_ck.items():
+                # Tolerance clustering by (is_stroke_only, explicit_ca, fill_rgb)
+                style_groups: List[List[_WmPathItem]] = []
+                for pi in c_items:
+                    placed = False
+                    for sg in style_groups:
+                        ref = sg[0]
+                        if (
+                            pi.is_stroke_only == ref.is_stroke_only
+                            and abs(pi.explicit_ca - ref.explicit_ca) <= 0.02
+                            and max(
+                                abs(pi.fill_rgb[0] - ref.fill_rgb[0]),
+                                abs(pi.fill_rgb[1] - ref.fill_rgb[1]),
+                                abs(pi.fill_rgb[2] - ref.fill_rgb[2]),
+                            ) <= 0.03
+                        ):
+                            sg.append(pi)
+                            placed = True
+                            break
+                    if not placed:
+                        style_groups.append([pi])
+
+                for sg in style_groups:
+                    p_i = sg[0].page_idx
+                    vw, vh = page_vis_dims[p_i]
+                    vw = max(1.0, vw)
+                    vh = max(1.0, vh)
+                    excl_ids = obvious_wm_ids_by_page[p_i] | path_ids_by_page[p_i]
+
+                    # Separate repeated subset (Path A)
+                    rep_grp: List[_WmPathItem] = []
+                    if num_pages >= 2:
+                        for pi in sg:
+                            pk = item_proto_id.get(id(pi))
+                            if pk is not None:
+                                pr = proto_buckets[pk[0]][pk[1]]
+                                if len(pr[9]) >= rep_thresh:
+                                    rep_grp.append(pi)
+
+                    def _check_cluster_remove(grp: Sequence[_WmPathItem], is_repeated: bool) -> bool:
+                        if not grp:
+                            return False
+                        ub = _group_union_bbox(grp)
+                        if not _in_center_l5(ub, vw, vh):
+                            return False
+                        ub_w = ub[2] - ub[0]
+                        ub_h = ub[3] - ub[1]
+                        span_frac = max(ub_w / vw, ub_h / vh)
+                        total_c = sum(p.curve_count for p in grp)
+                        total_sp = sum(p.subpath_count for p in grp)
+                        med_ca = sorted(p.explicit_ca for p in grp)[len(grp) // 2]
+                        med_surf_y = sorted(p.surf_orig_y for p in grp)[len(grp) // 2]
+                        med_y = sorted(p.orig_y for p in grp)[len(grp) // 2]
+                        rep_item = grp[len(grp) // 2]
+                        overlaps = page_bbox_indices[p_i].overlaps(ub, excl_ids)
+                        is_col, is_diag = _is_group_collinear(grp)
+
+                        # Dark-surface guard (mirroring Layer 4)
+                        if med_surf_y < 0.35:
+                            if med_ca > 0.65:
+                                return False
+                            if med_ca > 0.35 and wcag_contrast(rep_item.fill_rgb, rep_item.surf_mapped_rgb) >= 5.0:
+                                return False
+
+                        if is_repeated:
+                            # Path A: cross-page repeated flattened paths
+                            has_word_shape = (len(grp) >= 3 and total_c >= 4) or (
+                                any(p.curve_count >= 12 for p in grp) and max(ub_w, ub_h) >= 0.25 * min(vw, vh)
+                            )
+                            if not has_word_shape:
+                                return False
+                            if len(grp) >= 4 and not is_diag:
+                                uniq_r = {(p.curve_count, p.line_count, p.subpath_count) for p in grp}
+                                if len(uniq_r) == 1 and med_ca > 0.35:
+                                    return False
+                            if med_ca > 0.65:
+                                # Opaque repeated paths: require pastel/light luminance AND body overlap or large diagonal word
+                                if not (med_y >= 0.45 or (med_y >= 0.30 and _rgb_sat(rep_item.fill_rgb) <= 0.60)):
+                                    return False
+                                return overlaps or (is_diag and span_frac >= 0.30)
+                            if med_ca <= 0.35:
+                                return overlaps or is_diag or span_frac >= 0.35
+                            return overlaps or is_diag
+
+                        # Path B: single-page / non-repeating fallback
+                        if med_ca > 0.58:
+                            return False
+                        if span_frac < 0.30 or total_c < 16:
+                            return False
+                        if len(grp) == 1:
+                            if total_sp < 4 or total_c < 20:
+                                return False
+                            avg_c = total_c / max(1, total_sp)
+                        elif len(grp) >= 4:
+                            avg_c = total_c / len(grp)
+                        else:
+                            return False
+                        if not _shape_variety_ok(grp, min_req_4=2):
+                            return False
+                        if not is_col:
+                            return False
+                        return is_diag or (overlaps and avg_c >= 6.0)
+
+                    chosen_groups: List[List[_WmPathItem]] = []
+                    if rep_grp and _check_cluster_remove(rep_grp, is_repeated=True):
+                        chosen_groups.append(rep_grp)
+                    elif _check_cluster_remove(sg, is_repeated=False):
+                        chosen_groups.append(sg)
+                    elif len(sg) > 1:
+                        # Isolate compound word paths and contiguous runs so distinct same-color watermarks
+                        # (or a watermark sharing color/alpha with a chart) are evaluated independently.
+                        sg_sorted = sorted(sg, key=lambda item: item.start_idx)
+                        sub_runs: List[List[_WmPathItem]] = []
+                        for item in sg_sorted:
+                            is_comp = item.subpath_count >= 4 and item.curve_count >= 20
+                            if is_comp:
+                                sub_runs.append([item])
+                            elif sub_runs and not (sub_runs[-1][0].subpath_count >= 4 and sub_runs[-1][0].curve_count >= 20):
+                                prev = sub_runs[-1][-1]
+                                pcx = 0.5 * (prev.vbbox[0] + prev.vbbox[2])
+                                pcy = 0.5 * (prev.vbbox[1] + prev.vbbox[3])
+                                icx = 0.5 * (item.vbbox[0] + item.vbbox[2])
+                                icy = 0.5 * (item.vbbox[1] + item.vbbox[3])
+                                if (
+                                    item.has_stroke == prev.has_stroke
+                                    and (item.start_idx - prev.end_idx) <= 40
+                                    and math.hypot(icx - pcx, icy - pcy) <= 0.28 * min(vw, vh)
+                                ):
+                                    sub_runs[-1].append(item)
+                                else:
+                                    sub_runs.append([item])
+                            else:
+                                sub_runs.append([item])
+                        if len(sub_runs) > 1:
+                            for sr in sub_runs:
+                                if _check_cluster_remove(sr, is_repeated=False):
+                                    chosen_groups.append(sr)
+
+                    if chosen_groups:
+                        spans_out = plan.path_strip_spans_by_container.setdefault(ck, [])
+                        spans_seen = set(spans_out)
+                        for chosen_grp in chosen_groups:
+                            ub_sel = _group_union_bbox(chosen_grp)
+                            for pi in chosen_grp:
+                                sp_t = (pi.start_idx, pi.end_idx)
+                                if sp_t not in spans_seen:
+                                    spans_out.append(sp_t)
+                                    spans_seen.add(sp_t)
+                            # Attach matching rotated thin `re` glyph stems (e.g., I/H/L/T/-) inside triggered cluster bbox
+                            ref0 = chosen_grp[0]
+                            for rpi in rot_re_paths_by_ck.get(ck, ()):
+                                sp_r = (rpi.start_idx, rpi.end_idx)
+                                if (
+                                    sp_r not in spans_seen
+                                    and abs(rpi.explicit_ca - ref0.explicit_ca) <= 0.03
+                                    and max(
+                                        abs(rpi.fill_rgb[0] - ref0.fill_rgb[0]),
+                                        abs(rpi.fill_rgb[1] - ref0.fill_rgb[1]),
+                                        abs(rpi.fill_rgb[2] - ref0.fill_rgb[2]),
+                                    ) <= 0.04
+                                    and (
+                                        rpi.vbbox[2] + 4.0 >= ub_sel[0]
+                                        and rpi.vbbox[0] - 4.0 <= ub_sel[2]
+                                        and rpi.vbbox[3] + 4.0 >= ub_sel[1]
+                                        and rpi.vbbox[1] - 4.0 <= ub_sel[3]
+                                    )
+                                ):
+                                    spans_out.append(sp_r)
+                                    spans_seen.add(sp_r)
+                            plan.path_cluster_count_by_container[ck] = plan.path_cluster_count_by_container.get(ck, 0) + 1
+
         # Add non-Form-removed Image Do keys & BDC spans into plan
         for ck, idx in wm_img_keys:
             plan.do_strip_keys.add((ck, idx))
@@ -2891,6 +3443,7 @@ class DarkModeConverter:
                 return None
             do_i = tuple(sorted(idx for c, idx in plan.do_strip_keys if c == ck))
             tx_i = tuple(sorted(idx for c, idx in plan.text_strip_keys if c == ck))
+            pa_i = tuple(sorted(plan.path_strip_spans_by_container.get(ck, ())))
             bd_i = tuple(sorted((s.start_idx, s.end_idx, s.balanced) for s in plan.bdc_spans_by_container.get(ck, ())))
             child_sigs: List[Tuple[int, Any]] = []
             for child_ck, do_idx, child_xobj in form_call_links.get(ck, ()):
@@ -2900,10 +3453,10 @@ class DarkModeConverter:
                 if csig is not None:
                     plan.kept_form_calls[(ck, do_idx)] = (child_xobj, child_ck, csig)
                     child_sigs.append((do_idx, csig))
-            if not do_i and not tx_i and not bd_i and not child_sigs:
+            if not do_i and not tx_i and not pa_i and not bd_i and not child_sigs:
                 sig_memo[ck] = None
                 return None
-            sig = (do_i, tx_i, bd_i, tuple(sorted(child_sigs)))
+            sig = (do_i, tx_i, pa_i, bd_i, tuple(sorted(child_sigs)))
             sig_memo[ck] = sig
             return sig
 
@@ -2913,6 +3466,7 @@ class DarkModeConverter:
         plan.total_targets = (
             len(plan.do_strip_keys)
             + len(plan.text_strip_keys)
+            + sum(len(v) for v in plan.path_strip_spans_by_container.values())
             + sum(len(v) for v in plan.bdc_spans_by_container.values())
             + len(plan.kept_form_calls)
             + sum(plan.annot_count_by_page.values())
@@ -2927,17 +3481,23 @@ class DarkModeConverter:
         resources: Optional[pikepdf.Dictionary],
         parent_resources: Optional[pikepdf.Dictionary],
         plan: _WmPlan,
-        form_clone_cache: Dict[Any, pikepdf.Stream],
+        form_clone_cache: Dict[Any, Tuple[pikepdf.Stream, int]],
         visited_forms: set,
     ) -> Tuple[List[Any], int, bool]:
         """Strip targeted watermarks from an instruction sequence safely; returns (new_insts, removed_count, modified)."""
         spans = sorted(plan.bdc_spans_by_container.get(container_key, ()), key=lambda s: s.start_idx)
         span_by_start = {s.start_idx: s for s in spans}
+        path_spans = plan.path_strip_spans_by_container.get(container_key, ())
         has_do = any(c == container_key for c, _ in plan.do_strip_keys)
         has_tx = any(c == container_key for c, _ in plan.text_strip_keys)
+        has_pa = bool(path_spans)
         has_kf = any(c == container_key for c, _ in plan.kept_form_calls)
-        if not spans and not has_do and not has_tx and not has_kf:
+        if not spans and not has_do and not has_tx and not has_pa and not has_kf:
             return insts, 0, False
+
+        path_strip_indices: set[int] = set()
+        for ps_i, pe_i in path_spans:
+            path_strip_indices.update(range(ps_i, pe_i + 1))
 
         _PERSISTENT_STATE_OPS = frozenset({
             "rg", "RG", "g", "G", "k", "K", "cs", "CS", "sc", "scn", "SC", "SCN",
@@ -3043,6 +3603,12 @@ class DarkModeConverter:
             if op == "BDC" and len(args) >= 2 and isinstance(args[1], pikepdf.Name):
                 kept_prop_names.add(args[1])
 
+            # 2.5) Layer 5 flattened outlined-glyph / translucent vector-path removal
+            if idx in path_strip_indices and op in _PATH_OPS_AND_PAINT:
+                modified = True
+                idx += 1
+                continue
+
             # 3) Do (Image or Form)
             if op == "Do" and args:
                 xname = args[0]
@@ -3055,8 +3621,9 @@ class DarkModeConverter:
                 if (container_key, idx) in plan.kept_form_calls:
                     orig_xobj, child_ck, csig = plan.kept_form_calls[(container_key, idx)]
                     cache_k = (orig_xobj.objgen, csig)
+                    f_rm_cached = 0
                     if cache_k in form_clone_cache:
-                        cloned_form = form_clone_cache[cache_k]
+                        cloned_form, f_rm_cached = form_clone_cache[cache_k]
                     elif orig_xobj.objgen not in visited_forms:
                         visited_forms.add(orig_xobj.objgen)
                         form_copy = pdf.make_indirect(copy.copy(orig_xobj))
@@ -3081,11 +3648,11 @@ class DarkModeConverter:
                             form_copy.write(pikepdf.unparse_content_stream(new_f_insts))
                             if cloned_f_res is not None:
                                 form_copy[Name.Resources] = cloned_f_res
-                            removed_count += f_rm
+                            f_rm_cached = f_rm
                         cloned_form = form_copy
-                        form_clone_cache[cache_k] = cloned_form
+                        form_clone_cache[cache_k] = (cloned_form, f_rm_cached)
                     else:
-                        cloned_form = form_clone_cache[cache_k]
+                        cloned_form = orig_xobj
 
                     # Bind unique non-colliding XObject key if resources exist
                     if resources is not None:
@@ -3099,6 +3666,7 @@ class DarkModeConverter:
                         kept_xobj_names.add(new_xname)
                         removed_xobj_names.add(xname)
                         out.append(ContentStreamInstruction([new_xname], Operator("Do")))
+                        removed_count += f_rm_cached
                         modified = True
                     else:
                         kept_xobj_names.add(xname)
@@ -3206,7 +3774,9 @@ class DarkModeConverter:
             out.append(inst)
             idx += 1
 
-        removed_count += plan.text_cluster_count_by_container.get(container_key, 0)
+        if modified:
+            removed_count += plan.text_cluster_count_by_container.get(container_key, 0)
+            removed_count += plan.path_cluster_count_by_container.get(container_key, 0)
 
         # Prune unreferenced /XObject and /Properties keys directly from cloned resources
         if modified and resources is not None:
@@ -3284,13 +3854,14 @@ class DarkModeConverter:
             progress_callback(ProgressUpdate("Removing watermarks", 0, total_pages))
 
         total_removed = 0
-        form_clone_cache: Dict[Any, pikepdf.Stream] = {}
+        form_clone_cache: Dict[Any, Tuple[pikepdf.Stream, int]] = {}
 
         for p_idx, page in enumerate(pdf.pages):
             ck = ("page", p_idx)
             has_stream_targets = (
                 any(c == ck for c, _ in plan.do_strip_keys)
                 or any(c == ck for c, _ in plan.text_strip_keys)
+                or bool(plan.path_strip_spans_by_container.get(ck))
                 or bool(plan.bdc_spans_by_container.get(ck))
                 or any(c == ck for c, _ in plan.kept_form_calls)
             )
@@ -3374,7 +3945,7 @@ class DarkModeConverter:
     ) -> Tuple[pikepdf.Dictionary, RGB, float]:
         """Clone a ShadingType 2/3 dictionary, map stops into theme dark surfaces, and convert to DeviceRGB."""
         og = sh_obj.objgen
-        if og in self._shading_cache:
+        if og != (0, 0) and og in self._shading_cache:
             return self._shading_cache[og]
 
         cs = _resolve_colorspace(sh_obj.get("/ColorSpace", Name.DeviceRGB), resources)
@@ -3392,6 +3963,43 @@ class DarkModeConverter:
             and sd1 == 1.0
         )
 
+        # Preserve exact hard stops on FunctionType 3 stitching functions built from linear FunctionType 2 ramps
+        # (e.g., Chromium/Skia table border + cell padding gradients with duplicate /Bounds entries).
+        is_exact_stitched_linear = False
+        st_subs: List[pikepdf.Dictionary] = []
+        st_bounds: List[float] = []
+        if (
+            not is_exact_2stop
+            and isinstance(fn, pikepdf.Dictionary)
+            and int(fn.get("/FunctionType", 0)) == 3
+            and [float(x) for x in fn.get("/Domain", [0.0, 1.0])][:2] == [0.0, 1.0]
+            and sd0 == 0.0
+            and sd1 == 1.0
+        ):
+            raw_subs = fn.get("/Functions")
+            raw_bounds = fn.get("/Bounds")
+            if (
+                isinstance(raw_subs, pikepdf.Array)
+                and isinstance(raw_bounds, pikepdf.Array)
+                and 1 <= len(raw_subs) <= 64
+                and len(raw_bounds) == len(raw_subs) - 1
+            ):
+                all_lin = True
+                cand_subs: List[pikepdf.Dictionary] = []
+                for sf in raw_subs:
+                    if not (
+                        isinstance(sf, pikepdf.Dictionary)
+                        and int(sf.get("/FunctionType", 0)) == 2
+                        and float(sf.get("/N", 1.0)) == 1.0
+                    ):
+                        all_lin = False
+                        break
+                    cand_subs.append(sf)
+                if all_lin:
+                    is_exact_stitched_linear = True
+                    st_subs = cand_subs
+                    st_bounds = [float(b) for b in raw_bounds]
+
         if is_exact_2stop:
             c0_raw = [float(x) for x in fn.get("/C0", [0.0] * cs.n_comp)]
             c1_raw = [float(x) for x in fn.get("/C1", [1.0] * cs.n_comp)]
@@ -3406,6 +4014,43 @@ class DarkModeConverter:
                 fn_copy[Name.Range] = pikepdf.Array([0, 1, 0, 1, 0, 1])
             avg_mapped = (0.5 * (m0[0] + m1[0]), 0.5 * (m0[1] + m1[1]), 0.5 * (m0[2] + m1[2]))
             avg_orig_Y = 0.5 * (wcag_luminance(rgb0) + wcag_luminance(rgb1))
+            new_fn_obj = fn_copy
+        elif is_exact_stitched_linear:
+            edges = [0.0, *st_bounds, 1.0]
+            new_subs: List[pikepdf.Object] = []
+            w_sum = 0.0
+            m_acc = [0.0, 0.0, 0.0]
+            y_acc = 0.0
+            for idx_s, sf in enumerate(st_subs):
+                c0_raw = [float(x) for x in sf.get("/C0", [0.0] * cs.n_comp)]
+                c1_raw = [float(x) for x in sf.get("/C1", [1.0] * cs.n_comp)]
+                rgb0 = _eval_color_operands(cs, c0_raw) or (0.0, 0.0, 0.0)
+                rgb1 = _eval_color_operands(cs, c1_raw) or (1.0, 1.0, 1.0)
+                m0 = map_color(rgb0, "surface", self.theme)
+                m1 = map_color(rgb1, "surface", self.theme)
+                sf_copy = copy.copy(sf)
+                sf_copy[Name.C0] = pikepdf.Array([_fmt(m0[0]), _fmt(m0[1]), _fmt(m0[2])])
+                sf_copy[Name.C1] = pikepdf.Array([_fmt(m1[0]), _fmt(m1[1]), _fmt(m1[2])])
+                if "/Range" in sf_copy:
+                    sf_copy[Name.Range] = pikepdf.Array([0, 1, 0, 1, 0, 1])
+                new_subs.append(pdf.make_indirect(sf_copy))
+                span_w = max(0.0, edges[idx_s + 1] - edges[idx_s])
+                if span_w > 0.0:
+                    w_sum += span_w
+                    m_acc[0] += span_w * 0.5 * (m0[0] + m1[0])
+                    m_acc[1] += span_w * 0.5 * (m0[1] + m1[1])
+                    m_acc[2] += span_w * 0.5 * (m0[2] + m1[2])
+                    y_acc += span_w * 0.5 * (wcag_luminance(rgb0) + wcag_luminance(rgb1))
+            fn_copy = copy.copy(fn)
+            fn_copy[Name.Functions] = pikepdf.Array(new_subs)
+            if "/Range" in fn_copy:
+                fn_copy[Name.Range] = pikepdf.Array([0, 1, 0, 1, 0, 1])
+            if w_sum > 0.0:
+                avg_mapped = (m_acc[0] / w_sum, m_acc[1] / w_sum, m_acc[2] / w_sum)
+                avg_orig_Y = y_acc / w_sum
+            else:
+                avg_mapped = self.theme.bg
+                avg_orig_Y = 1.0
             new_fn_obj = fn_copy
         else:
             n_seg = 16
@@ -3457,7 +4102,8 @@ class DarkModeConverter:
             sh_copy[Name.Background] = pikepdf.Array([_fmt(m_bg[0]), _fmt(m_bg[1]), _fmt(m_bg[2])])
 
         sh_ind = pdf.make_indirect(sh_copy)
-        self._shading_cache[og] = (sh_ind, avg_mapped, avg_orig_Y)
+        if og != (0, 0):
+            self._shading_cache[og] = (sh_ind, avg_mapped, avg_orig_Y)
         return sh_ind, avg_mapped, avg_orig_Y
 
     def _is_simple_pattern2(self, pat_obj: Any, resources: Optional[pikepdf.Dictionary]) -> bool:
@@ -3472,13 +4118,14 @@ class DarkModeConverter:
     ) -> Tuple[pikepdf.Dictionary, RGB, float]:
         """Clone a PatternType 2 shading pattern with dark-mode adapted /Shading."""
         og = pat_obj.objgen
-        if og in self._pattern_cache:
+        if og != (0, 0) and og in self._pattern_cache:
             return self._pattern_cache[og]
         sh_ind, avg_mapped, avg_orig_Y = self._adapt_simple_shading(pdf, pat_obj["/Shading"], resources)
         pat_copy = copy.copy(pat_obj)
         pat_copy[Name.Shading] = sh_ind
         pat_ind = pdf.make_indirect(pat_copy)
-        self._pattern_cache[og] = (pat_ind, avg_mapped, avg_orig_Y)
+        if og != (0, 0):
+            self._pattern_cache[og] = (pat_ind, avg_mapped, avg_orig_Y)
         return pat_ind, avg_mapped, avg_orig_Y
 
     def _is_page_already_dark(self, page: pikepdf.Page) -> bool:
@@ -4430,14 +5077,51 @@ class DarkModeConverter:
         else:
             role_key = "normal"
         key = (xobj.objgen, role_key)
-        cached = self._image_cache.get_item(key)
-        if cached is not None:
-            return cached
+        if xobj.objgen != (0, 0):
+            cached = self._image_cache.get_item(key)
+            if cached is not None:
+                return cached
+
+        # Fast-path for solid-ink swatch images masked by a higher-resolution /SMask text stencil
+        # (e.g., PowerPoint exports black text as a 2x2 black /Indexed image with a 1-bit text /SMask).
+        sm_obj = xobj.get("/SMask")
+        if (not is_wm) and isinstance(sm_obj, pikepdf.Stream):
+            bw = int(xobj.get("/Width", 0))
+            bh = int(xobj.get("/Height", 0))
+            sm_w = int(sm_obj.get("/Width", 0))
+            sm_h = int(sm_obj.get("/Height", 0))
+            if 1 <= bw <= 4 and 1 <= bh <= 4 and (sm_w >= 8 or sm_h >= 8):
+                try:
+                    raw_base = pikepdf.PdfImage(xobj).as_pil_image()
+                except Exception:
+                    raw_base = None
+                if raw_base is not None:
+                    base_rgba = raw_base.convert("RGBA")
+                    rgba_arr = np.asarray(base_rgba)
+                    vis_mask = rgba_arr[..., 3] > 8
+                    if bool(np.any(vis_mask)):
+                        vis_rgb = rgba_arr[vis_mask, :3]
+                        lo_rgb = vis_rgb.min(axis=0)
+                        hi_rgb = vis_rgb.max(axis=0)
+                        if bool(np.all(hi_rgb - lo_rgb <= 2)):
+                            orig_rgb = (float(lo_rgb[0]) / 255.0, float(lo_rgb[1]) / 255.0, float(lo_rgb[2]) / 255.0)
+                            surf_rgb = self.theme.bg if container_orig_y >= 0.35 else (0.10, 0.12, 0.16)
+                            mapped_rgb = map_color(orig_rgb, "text", self.theme, surf_rgb, container_orig_y)
+                            m_u8 = tuple(int(round(max(0.0, min(1.0, c)) * 255.0)) for c in mapped_rgb)
+                            sw_im = Image.new("RGB", (bw, bh), m_u8)
+                            sw_obj = make_pdf_image_xobject(pdf, sw_im, prefer_jpeg=False)
+                            sw_obj[Name.SMask] = sm_obj
+                            new_sw = pdf.make_indirect(sw_obj)
+                            val_sw = (new_sw, "stencil_text", wcag_luminance(orig_rgb), 1.0)
+                            if xobj.objgen != (0, 0):
+                                self._image_cache.put_item(key, val_sw)
+                            return val_sw
 
         pil_img = self._decode_image_xobject_pil(xobj, owner_resources)
         if pil_img is None:
             val_skip = (xobj, "already_dark", 1.0, 1.0)
-            self._image_cache.put_item(key, val_skip)
+            if xobj.objgen != (0, 0):
+                self._image_cache.put_item(key, val_skip)
             return val_skip
 
         src_filters = {f for f, _ in self._normalize_image_filters(xobj)}
@@ -4483,7 +5167,8 @@ class DarkModeConverter:
             mean_ink = 1.0
 
         val = (new_obj, kind, orig_y, mean_ink)
-        self._image_cache.put_item(key, val)
+        if xobj.objgen != (0, 0):
+            self._image_cache.put_item(key, val)
         return val
 
     def _get_dimmed_gs(self, pdf: pikepdf.Pdf, gs_dict: pikepdf.Dictionary, mean_ink: float) -> pikepdf.Dictionary:
@@ -4495,15 +5180,17 @@ class DarkModeConverter:
             target_ca = min(orig_ca, 0.08 / max(mean_ink, 0.12))
         target_ca = max(0.03, min(0.18, round(target_ca, 4)))
 
-        cache_key = (gs_dict.objgen, target_ca)
-        if cache_key in self._gs_cache:
+        gs_og = gs_dict.objgen
+        cache_key = (gs_og, target_ca)
+        if gs_og != (0, 0) and cache_key in self._gs_cache:
             return self._gs_cache[cache_key]
 
         cloned = copy.copy(gs_dict)
         cloned[Name.ca] = target_ca
         cloned[Name.CA] = target_ca
         ind = pdf.make_indirect(cloned)
-        self._gs_cache[cache_key] = ind
+        if gs_og != (0, 0):
+            self._gs_cache[cache_key] = ind
         return ind
 
     def _rewrite_instructions(
@@ -5051,24 +5738,35 @@ class DarkModeConverter:
                         drop_fill = True
                         push_surface(bbox, self.theme.bg, 1.0)
                     else:
-                        is_thin_ortho = (
-                            (not has_curves)
-                            and subpath_count <= 2
-                            and len(path_pts) <= 10
-                            and min(pw, ph) <= 2.5
-                            and max(pw, ph) >= 12.0
-                            and area < 400.0
-                        )
-                        is_white_icon_on_dark = (
-                            surf.orig_Y < 0.35
-                            and orig_y_fill >= 0.90
-                            and (has_curves or area < 2500.0)
-                        )
                         bbox_key = (round(bbox[0], 1), round(bbox[1], 1), round(bbox[2], 1), round(bbox[3], 1))
                         is_curved_glyph = has_curves and (len(path_pts) > 24 or subpath_count >= 2) and area < 0.04 * crop_area
                         is_dark_fg = (orig_y_fill < 0.12) and (
                             (dark_fg_bbox_keys is not None and bbox_key in dark_fg_bbox_keys)
                             or is_curved_glyph
+                        )
+                        is_short_border_joint = (
+                            (not has_curves)
+                            and (not is_dark_fg)
+                            and all_hv
+                            and subpath_count <= 2
+                            and len(path_pts) <= 10
+                            and min(pw, ph) <= 1.8
+                            and max(pw, ph) >= 1.5
+                            and max(pw, ph) >= 2.0 * max(min(pw, ph), 1e-4)
+                            and area < 400.0
+                        )
+                        is_thin_ortho = is_short_border_joint or (
+                            (not has_curves)
+                            and subpath_count <= 2
+                            and len(path_pts) <= 10
+                            and min(pw, ph) <= 2.5
+                            and max(pw, ph) >= 12.0
+                            and max(pw, ph) >= 6.0 * max(min(pw, ph), 1e-4)
+                        )
+                        is_white_icon_on_dark = (
+                            surf.orig_Y < 0.35
+                            and orig_y_fill >= 0.90
+                            and (has_curves or area < 2500.0)
                         )
                         is_vector_glyph_run = (subpath_count > 4) or (area < 400.0 and has_curves and len(path_pts) > 24) or is_dark_fg
                         is_surface = (not is_vector_glyph_run) and (not is_white_icon_on_dark) and (

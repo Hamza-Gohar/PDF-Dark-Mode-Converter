@@ -1600,6 +1600,36 @@ def analyze_document_enhancement(
     headings_by_page: Dict[int, List[HeadingInfo]] = {}
     outline_items: List[Tuple[int, int, str, Optional[float], bool]] = []
     xref_registry: Dict[Tuple[str, str], List[Tuple[int, float, bool]]] = {}
+    page_gray_cache: Dict[int, Tuple[Any, float, float]] = {}
+
+    def _is_heading_region_visible(p_idx: int, v_bbox: BBox, vw: float, vh: float) -> bool:
+        """Verify heading bbox has rendered ink pixels (filters clipped/hidden figure text)."""
+        if p_idx not in page_gray_cache:
+            try:
+                fp = pdfium_doc[p_idx]
+                try:
+                    bm = fp.render(scale=1.0)
+                    try:
+                        arr = bm.to_pil().convert("L")
+                        page_gray_cache[p_idx] = (arr, float(arr.width), float(arr.height))
+                    finally:
+                        bm.close()
+                finally:
+                    fp.close()
+            except Exception:
+                page_gray_cache[p_idx] = (None, vw, vh)
+        img_l, iw, ih = page_gray_cache[p_idx]
+        if img_l is None or vw <= 0.0 or vh <= 0.0:
+            return True
+        x0 = max(0, int(v_bbox[0] * iw / vw))
+        x1 = min(int(iw), int(math.ceil(v_bbox[2] * iw / vw)) + 1)
+        y0 = max(0, int((vh - v_bbox[3]) * ih / vh))
+        y1 = min(int(ih), int(math.ceil((vh - v_bbox[1]) * ih / vh)) + 1)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        crop_l = img_l.crop((x0, y0, x1, y1))
+        lo, hi = crop_l.getextrema()
+        return (hi - lo) >= 24
 
     for ln, min_tier, xref_key in raw_cands:
         st = _style_key(ln)
@@ -1614,10 +1644,14 @@ def analyze_document_enhancement(
             and meta.max_single_img_coverage < 0.70
             and page_char_stats.get(ln.page_idx, (0, 0))[0] > page_char_stats.get(ln.page_idx, (0, 0))[1]
         )
+        heading_visible = True
+        if apply_visual and is_vec_page and (not ln.is_ocr) and tier in (0, 1):
+            heading_visible = _is_heading_region_visible(ln.page_idx, ln.v_bbox, vis_w, vis_h)
 
         needs_faux = (
             apply_visual
             and is_vec_page
+            and heading_visible
             and tier in (0, 1, 2)
             and (not ln.is_bold)
             and (not ln.is_double_strike)
@@ -1629,7 +1663,7 @@ def analyze_document_enhancement(
 
         draw_rule: Optional[Literal["underline", "left_bar", "right_bar"]] = None
         rule_bbox: Optional[BBox] = None
-        if apply_visual and is_vec_page and (not ln.is_ocr) and tier in (0, 1):
+        if apply_visual and is_vec_page and heading_visible and (not ln.is_ocr) and tier in (0, 1):
             vx0, vy0, vx1, vy1 = ln.v_bbox
             cand_kind: Literal["underline", "left_bar", "right_bar"]
             if tier == 0:
@@ -1680,12 +1714,24 @@ def analyze_document_enhancement(
         )
         headings_by_page.setdefault(ln.page_idx, []).append(hi)
 
-        if ln.unicode_ok:
-            use_fit = meta.rotate != 0
-            top_y = None if use_fit else min(meta.crop[3], ln.bbox[3] + 6.0)
-            outline_items.append((ln.page_idx, tier, ln.text[:120], top_y, use_fit))
-            if xref_key is not None:
-                xref_registry.setdefault(xref_key, []).append((ln.page_idx, top_y or meta.crop[3], use_fit))
+        if ln.unicode_ok and heading_visible:
+            title_cand = ln.text[:120].strip()
+            is_garbled_rtl = (
+                ln.is_rtl
+                and (not apply_visual)
+                and bool(title_cand)
+                and (
+                    unicodedata.category(title_cand[0]) in ("Mn", "Me")
+                    or title_cand[0] in ("\u0614", "(", ")", "—")
+                    or title_cand.count("(") != title_cand.count(")")
+                )
+            )
+            if not is_garbled_rtl and title_cand:
+                use_fit = meta.rotate != 0
+                top_y = None if use_fit else min(meta.crop[3], ln.bbox[3] + 6.0)
+                outline_items.append((ln.page_idx, tier, title_cand, top_y, use_fit))
+                if xref_key is not None:
+                    xref_registry.setdefault(xref_key, []).append((ln.page_idx, top_y or meta.crop[3], use_fit))
 
     apply_outlines = (not has_existing_outlines) and (len(outline_items) >= 2)
 

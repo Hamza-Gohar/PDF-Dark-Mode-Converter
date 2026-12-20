@@ -374,8 +374,12 @@ def _map_color_cached(
                 return theme.border
             # Light divider lines on white -> subtle muted border slightly darker/lighter
             return lerp_oklab(theme.bg, theme.border, 0.75)
-        # Chromatic rules (gold, blue, green dividers): keep hue, comfortable muted lightness
-        L_out = max(0.64, min(0.75, 0.70 + 0.10 * (0.55 - L_in)))
+        # Chromatic rules (gold, blue, green dividers): keep hue, comfortable muted lightness.
+        # Keep dark chromatic borders/bars (e.g., #1F2A5A navy) calm rather than boosting to glowing pastel.
+        if L_in < 0.45:
+            L_out = max(0.42, min(0.56, L_in + 0.16))
+        else:
+            L_out = max(0.64, min(0.75, 0.70 + 0.10 * (0.55 - L_in)))
         C_out = min(C_in, 0.10)
         return oklch_to_rgb_scalar(L_out, C_out, h_in)
 

@@ -842,3 +842,120 @@ def test_p2_ccitt_k0_decode_owner_encryption_warning_and_cli_hardening(
     assert not list(rec_out.rglob("out_sub*"))
 
 
+
+
+def test_direct_pattern_shading_cache_borders_and_smask_stencil(tmp_path: Path) -> None:
+    """Guard objgen==(0,0) shading cache isolation, thin border joints, navy rule uniformity, and 2x2 SMask stencils."""
+    src = tmp_path / "core_regressions.pdf"
+    out = tmp_path / "core_regressions_dark.pdf"
+
+    with pikepdf.Pdf.new() as pdf:
+        # Two indirect PatternType 2 dicts whose nested /Shading dicts are BOTH direct (objgen == (0, 0)):
+        # P1 is dark navy (#1F2A5A) banner gradient; P2 is stitched gray-border + light-zebra table gradient.
+        fn_navy = pdf.make_indirect(
+            pikepdf.Dictionary(
+                FunctionType=2,
+                Domain=[0, 1],
+                C0=[0.122, 0.165, 0.353],
+                C1=[0.122, 0.165, 0.353],
+                N=1,
+            )
+        )
+        fn_st = pdf.make_indirect(
+            pikepdf.Dictionary(
+                FunctionType=3,
+                Domain=[0, 1],
+                Bounds=[0.15, 0.15],
+                Encode=[0, 1, 0, 1, 0, 1],
+                Functions=pikepdf.Array([
+                    pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0.722, 0.722, 0.722], C1=[0.722, 0.722, 0.722], N=1),
+                    pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0.722, 0.722, 0.722], C1=[0.957, 0.961, 0.973], N=1),
+                    pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0.957, 0.961, 0.973], C1=[0.957, 0.961, 0.973], N=1),
+                ]),
+            )
+        )
+        p1 = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Pattern,
+                PatternType=2,
+                Shading=pikepdf.Dictionary(ShadingType=2, ColorSpace=pikepdf.Name.DeviceRGB, Coords=[0, 700, 0, 740], Extend=[True, True], Function=fn_navy),
+            )
+        )
+        p2 = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Pattern,
+                PatternType=2,
+                Shading=pikepdf.Dictionary(ShadingType=2, ColorSpace=pikepdf.Name.DeviceRGB, Coords=[0, 500, 0, 520], Extend=[True, True], Function=fn_st),
+            )
+        )
+
+        # 2x2 solid-black /Indexed image with a larger 1-bit text /SMask (PowerPoint text stencil)
+        swatch = pdf.make_stream(b"\x00\x00\x00\x00")
+        swatch[pikepdf.Name.Type] = pikepdf.Name.XObject
+        swatch[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        swatch[pikepdf.Name.Width] = 2
+        swatch[pikepdf.Name.Height] = 2
+        swatch[pikepdf.Name.BitsPerComponent] = 8
+        swatch[pikepdf.Name.ColorSpace] = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 1, pikepdf.String(b"\x00\x00\x00\xff\xff\xff")])
+        sm = pdf.make_stream(b"\xff" * (120 * 20 // 8))
+        sm[pikepdf.Name.Type] = pikepdf.Name.XObject
+        sm[pikepdf.Name.Subtype] = pikepdf.Name.Image
+        sm[pikepdf.Name.Width] = 120
+        sm[pikepdf.Name.Height] = 20
+        sm[pikepdf.Name.BitsPerComponent] = 1
+        sm[pikepdf.Name.ColorSpace] = pikepdf.Name.DeviceGray
+        swatch[pikepdf.Name.SMask] = pdf.make_indirect(sm)
+
+        pg = pdf.add_blank_page(page_size=(600, 800))
+        pg.Resources = pikepdf.Dictionary(
+            Pattern=pikepdf.Dictionary(P1=p1, P2=p2),
+            XObject=pikepdf.Dictionary(ImSw=pdf.make_indirect(swatch)),
+        )
+        pg.Contents = pdf.make_stream(
+            # 1) Paint navy header P1 at top
+            b"q /Pattern cs /P1 scn 60 700 480 40 re f Q\n"
+            # 2) Paint stitched table pattern P2 at middle (must NOT inherit navy P1!)
+            b"q /Pattern cs /P2 scn 60 500 480 20 re f Q\n"
+            # 3) Short thin gray vertical border joint (0.48 x 2.76 pt) -> must map to muted border, NOT ivory text!
+            b"q 0.722 0.722 0.722 rg 100 500 0.48 2.76 re f Q\n"
+            # 4) Narrow (70 x 2.4 pt) & wide (240 x 2.4 pt) segments of same navy bottom border -> identical mapped color!
+            b"q 0.122 0.165 0.353 rg 60 440 70 2.4 re f 130 440 240 2.4 re f Q\n"
+            # 5) 2x2 black stencil swatch with 120x20 1-bit SMask -> must render light ivory (not black-on-dark)!
+            b"q 120 0 0 20 60 200 cm /ImSw Do Q\n"
+        )
+        pdf.save(src)
+
+    DarkModeConverter("warm-charcoal", watermarks="remove", enhance="off").convert(src, out)
+
+    with pikepdf.open(out) as chk:
+        p2_dm = chk.pages[0]["/Resources"]["/Pattern"]["/P2_dm"]
+        fn_dm = p2_dm["/Shading"]["/Function"]
+        assert int(fn_dm["/FunctionType"]) == 3
+        assert len(fn_dm["/Functions"]) == 3  # exact hard stops preserved
+        c0_last = [float(x) for x in fn_dm["/Functions"][2]["/C0"]]
+        assert c0_last[2] - c0_last[0] < 0.08, f"P2_dm poisoned by navy P1: {c0_last}"
+
+        insts = pikepdf.parse_content_stream(chk.pages[0])
+        rg = None
+        joint_rg = None
+        nav_seg_rgs = []
+        for ins in insts:
+            op = str(ins.operator)
+            if op == "rg":
+                rg = tuple(round(float(x), 3) for x in ins.operands)
+            elif op == "re" and len(ins.operands) == 4:
+                _, _, w, h = [float(v) for v in ins.operands]
+                if abs(w - 0.48) < 0.05 and abs(h - 2.76) < 0.05:
+                    joint_rg = rg
+                elif abs(h - 2.4) < 0.05 and w in (70.0, 240.0):
+                    nav_seg_rgs.append(rg)
+        assert joint_rg is not None and max(joint_rg) < 0.40, f"Short border joint turned bright text: {joint_rg}"
+        assert len(nav_seg_rgs) == 2 and nav_seg_rgs[0] == nav_seg_rgs[1], f"Header border split by area: {nav_seg_rgs}"
+        assert max(nav_seg_rgs[0]) < 0.70, f"Dark navy border boosted too bright: {nav_seg_rgs[0]}"
+
+    doc = pdfium.PdfDocument(str(out))
+    arr = np.asarray(doc[0].render(scale=1.0).to_pil().convert("RGB"), dtype=np.float32) / 255.0
+    doc.close()
+    # Stencil swatch at (60..180, 200..220) -> PIL y=(580..600) must be bright ivory, not black-on-dark
+    sw_px = arr[585:595, 80:160]
+    assert float(np.mean(sw_px)) > 0.70, f"2x2 SMask text stencil stayed dark: mean={float(np.mean(sw_px))}"
